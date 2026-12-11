@@ -251,9 +251,22 @@
 
 ;; Language/provider integrations that init-dwim can discover when relevant.
 (use-package cider :defer t)
-(use-package sly :defer t
+
+(use-package sly
+  :defer t
   :config
   (setq inferior-lisp-program "sbcl"))
+
+;; Optional contribs surfaced by the Common Lisp provider.
+(use-package sly-asdf  :after sly :config (add-to-list 'sly-contribs 'sly-asdf 'append))
+(use-package sly-quicklisp :after sly :config (add-to-list 'sly-contribs 'sly-quicklisp 'append))
+(use-package sly-macrostep :after sly :config (add-to-list 'sly-contribs 'sly-macrostep 'append))
+(use-package sly-repl-ansi-color :after sly :config (add-to-list 'sly-contribs 'sly-repl-ansi-color 'append))
+(use-package sly-named-readtables :after sly :config (add-to-list 'sly-contribs 'sly-named-readtables 'append))
+
+;; Make .asd files Lisp buffers so the provider (and SLY) apply to them.
+(add-to-list 'auto-mode-alist '("\\.asd\\'" . lisp-mode))
+
 (use-package pytest :defer t)
 (use-package jest-test-mode :defer t)
 (use-package go-mode :defer t)
@@ -12736,123 +12749,2139 @@ is retained for compatibility but returns nil."
       :action (lambda () (cider-interrupt))))))
 
 ;;; ── Common Lisp / SLY ────────────────────────────────────────────────────
+;;
+;; Layout of this section:
+;;
+;;   1. Customization
+;;   2. Helpers (contexts, connection, eval, projects/ASDF, tests, editing)
+;;   3. Action builders, one per theme (`init-dwim-cl--*-actions')
+;;   4. `init-dwim-common-lisp-provider', which stitches the builders together
+;;      depending on the kind of buffer (Lisp source, SLY REPL, SLY debugger,
+;;      inspector, xref buffer, trace dialog).
+;;
+;; Almost every SLY-backed action is declared through `init-dwim-cl--cmd',
+;; which hides it when the command is not defined or when its requirements
+;; (live connection, active region, symbol at point...) are not met.
+
+;;;; 1. Customization
+
+(defgroup init-dwim-cl nil
+  "Common Lisp actions for `init-dwim'."
+  :group 'lisp)
+
+(defcustom init-dwim-cl-lisp-candidates
+  '("sbcl" "ccl" "ccl64" "ecl" "abcl" "clasp" "cmucl" "clisp" "mkcl" "alisp")
+  "Lisp executables offered when choosing an implementation."
+  :type '(repeat string))
+
+(defcustom init-dwim-cl-output-buffer "*CL Output*"
+  "Buffer used to display multi-line evaluation results."
+  :type 'string)
+
+(defcustom init-dwim-cl-optimize-presets
+  '(("balanced" . "(declaim (optimize (speed 1) (safety 1) (debug 1)))")
+    ("fast"     . "(declaim (optimize (speed 3) (safety 1) (debug 0)))")
+    ("safe"     . "(declaim (optimize (speed 1) (safety 3) (debug 2)))")
+    ("debug"    . "(declaim (optimize (speed 0) (safety 3) (debug 3)))"))
+  "Presets offered by the \"Insert declaim optimize\" action."
+  :type '(alist :key-type string :value-type string))
+
+(defcustom init-dwim-cl-templates
+  '(("defun"             . "(defun @@ ()\n  \"Document me.\"\n  nil)")
+    ("defmacro"          . "(defmacro @@ (&body body)\n  \"Document me.\"\n  `(progn ,@body))")
+    ("defgeneric"        . "(defgeneric @@ (object)\n  (:documentation \"Document me.\"))")
+    ("defmethod"         . "(defmethod @@ ((object t))\n  nil)")
+    ("defclass"          . "(defclass @@ ()\n  ((slot :initarg :slot\n         :accessor slot\n         :initform nil\n         :documentation \"\"))\n  (:documentation \"Document me.\"))")
+    ("defstruct"         . "(defstruct (@@ (:copier nil))\n  (slot nil :type t))")
+    ("define-condition"  . "(define-condition @@ (error)\n  ((message :initarg :message :reader message))\n  (:report (lambda (c s) (format s \"~A\" (message c)))))")
+    ("print-object"      . "(defmethod print-object ((object @@) stream)\n  (print-unreadable-object (object stream :type t)\n    (format stream \"~S\" nil)))")
+    ("defvar"            . "(defvar *@@* nil\n  \"Document me.\")")
+    ("defparameter"      . "(defparameter *@@* nil\n  \"Document me.\")")
+    ("defconstant"       . "(defconstant +@@+ nil\n  \"Document me.\")")
+    ("deftype"           . "(deftype @@ ()\n  \"Document me.\"\n  't)")
+    ("declaim inline"    . "(declaim (inline @@))")
+    ("declaim ftype"     . "(declaim (ftype (function (t) t) @@))")
+    ("eval-when"         . "(eval-when (:compile-toplevel :load-toplevel :execute)\n  @@)")
+    ("handler-case"      . "(handler-case @@\n  (error (e)\n    (declare (ignorable e))\n    nil))")
+    ("restart-case"      . "(restart-case @@\n  (use-value (v)\n    v))")
+    ("with-open-file"    . "(with-open-file (stream @@ :direction :input)\n  (read-line stream nil))")
+    ("loop"              . "(loop for @@ in list\n      collect nil)")
+    ("destructuring-bind" . "(destructuring-bind (a b) @@\n  (list a b))")
+    ("multiple-value-bind" . "(multiple-value-bind (a b) @@\n    (values)\n  (list a b))")
+    ("labels"            . "(labels ((@@ ()\n           nil))\n  nil)")
+    ("unwind-protect"    . "(unwind-protect\n     @@\n  (progn))")
+    ("reader conditional" . "#+sbcl @@\n#-sbcl nil"))
+  "Alist of (NAME . TEMPLATE) offered by \"Insert Lisp template\".
+The first `@@' in TEMPLATE marks where point ends up."
+  :type '(alist :key-type string :value-type string))
+
+(defconst init-dwim-cl--wrappers
+  '(("progn"          "(progn "          ")")
+    ("let"            "(let () "         ")")
+    ("let*"           "(let* () "        ")")
+    ("when"           "(when t "         ")")
+    ("unless"         "(unless nil "     ")")
+    ("ignore-errors"  "(ignore-errors "  ")")
+    ("time"           "(time "           ")")
+    ("prog1"          "(prog1 "          ")")
+    ("lambda"         "(lambda () "      ")")
+    ("handler-case"   "(handler-case "   "\n  (error (e) (declare (ignorable e)) nil))")
+    ("unwind-protect" "(unwind-protect " "\n  (progn))"))
+  "Wrappers offered by \"Wrap form in...\": (NAME PREFIX SUFFIX).")
+
+(defconst init-dwim-cl--test-framework-regexps
+  '((fiveam     . "fiveam\\|\\b5am\\b")
+    (parachute  . "parachute")
+    (rove       . "\\brove\\b")
+    (fiasco     . "fiasco")
+    (lisp-unit2 . "lisp-unit2"))
+  "Alist mapping test framework symbols to regexps that reveal their use.")
+
+(defconst init-dwim-cl--test-def-regexp
+  "^(\\(?:[[:alnum:]_.-]+:+\\)?\\(?:def-?test\\*?\\|test\\|define-test\\)[ \t\n]+(?\\([^ \t\n()]+\\)"
+  "Match the start of a test definition; group 1 is the test name.")
+
+(defconst init-dwim-cl--tests-system-templates
+  '(("fiveam"    . "(asdf:defsystem #:@NAME@/tests\n  :description \"Tests for @NAME@\"\n  :depends-on (#:@NAME@ #:fiveam)\n  :pathname \"t/\"\n  :serial t\n  :components ((:file \"package\")\n               (:file \"tests\"))\n  :perform (asdf:test-op (op c)\n             (uiop:symbol-call :fiveam '#:run!\n                               (uiop:find-symbol* '#:@NAME@-suite :@NAME@/tests))))\n")
+    ("rove"      . "(asdf:defsystem #:@NAME@/tests\n  :description \"Tests for @NAME@\"\n  :depends-on (#:@NAME@ #:rove)\n  :pathname \"t/\"\n  :serial t\n  :components ((:file \"package\")\n               (:file \"tests\"))\n  :perform (asdf:test-op (op c)\n             (uiop:symbol-call :rove '#:run c)))\n")
+    ("parachute" . "(asdf:defsystem #:@NAME@/tests\n  :description \"Tests for @NAME@\"\n  :depends-on (#:@NAME@ #:parachute)\n  :pathname \"t/\"\n  :serial t\n  :components ((:file \"package\")\n               (:file \"tests\"))\n  :perform (asdf:test-op (op c)\n             (uiop:symbol-call :parachute '#:test :@NAME@/tests)))\n"))
+  "Scaffolds for a test system, keyed by framework.  @NAME@ is substituted.")
+
+(defconst init-dwim-cl--load-quicklisp-form
+  "(unless (find-package :ql) (let ((s (merge-pathnames \"quicklisp/setup.lisp\" (user-homedir-pathname)))) (when (probe-file s) (load s))))"
+  "Lisp form that loads Quicklisp's setup file when it is not loaded yet.")
+
+;;;; 2. Helpers
+
+;; Declared special so `let' binds them dynamically even before SLY is loaded.
+(defvar inferior-lisp-program)
+(defvar sly-default-lisp)
+
+;;;;; Contexts
+
+(defun init-dwim-cl--lisp-p ()
+  "Return non-nil in a Lisp source buffer."
+  (derived-mode-p 'lisp-mode))
+
+(defun init-dwim-cl--repl-p ()
+  "Return non-nil in a SLY REPL buffer."
+  (derived-mode-p 'sly-mrepl-mode))
+
+(defun init-dwim-cl--debugger-p ()
+  "Return non-nil in a SLY debugger buffer."
+  (derived-mode-p 'sly-db-mode))
+
+(defun init-dwim-cl--inspector-p ()
+  "Return non-nil in a SLY inspector buffer."
+  (derived-mode-p 'sly-inspector-mode))
+
+(defun init-dwim-cl--xref-p ()
+  "Return non-nil in a SLY xref buffer."
+  (derived-mode-p 'sly-xref-mode))
+
+(defun init-dwim-cl--trace-p ()
+  "Return non-nil in a SLY trace dialog buffer."
+  (derived-mode-p 'sly-trace-dialog-mode))
+
+(defun init-dwim-cl--any-context-p ()
+  "Return non-nil in any buffer the Common Lisp provider cares about."
+  (or (init-dwim--common-lisp-mode-p)
+      (init-dwim-cl--lisp-p)
+      (init-dwim-cl--repl-p)
+      (init-dwim-cl--debugger-p)
+      (init-dwim-cl--inspector-p)
+      (init-dwim-cl--xref-p)
+      (init-dwim-cl--trace-p)))
+
+(defun init-dwim-cl--asd-buffer-p ()
+  "Return non-nil when visiting an ASDF system definition file."
+  (and (buffer-file-name)
+       (string-match-p "\\.asd\\'" (buffer-file-name))))
+
+;;;;; Connection
+
+(defun init-dwim-cl--connected-p ()
+  "Return non-nil when SLY has a live connection."
+  (and (fboundp 'sly-connected-p)
+       (ignore-errors (sly-connected-p))))
+
+(defun init-dwim-cl--multiple-connections-p ()
+  "Return non-nil when more than one SLY connection is open."
+  (and (boundp 'sly-net-processes)
+       (cdr sly-net-processes)))
+
+(defun init-dwim-cl--require-connection ()
+  "Signal a `user-error' unless SLY is connected."
+  (unless (init-dwim-cl--connected-p)
+    (user-error "No Lisp connection: use the \"Start SLY\" action first")))
+
+;;;;; Action constructors
+
+(defun init-dwim-cl--first-bound (commands)
+  "Return the first fbound symbol among COMMANDS (a symbol or a list)."
+  (cl-find-if #'fboundp (ensure-list commands)))
+
+(defun init-dwim-cl--needs-p (needs)
+  "Return non-nil when every requirement in NEEDS holds.
+Known requirements: `connection', `disconnected', `multi-connection',
+`region', `symbol', `file', `project'."
+  (cl-every
+   (lambda (need)
+     (pcase need
+       ('connection (init-dwim-cl--connected-p))
+       ('disconnected (not (init-dwim-cl--connected-p)))
+       ('multi-connection (init-dwim-cl--multiple-connections-p))
+       ('region (use-region-p))
+       ('symbol (init-dwim--symbol-string))
+       ('file (buffer-file-name))
+       ('project (init-dwim-cl--project-systems))
+       (_ t)))
+   (ensure-list needs)))
+
+(cl-defun init-dwim-cl--make (title description priority fn
+                                    &key (needs 'connection) predicate available
+                                    (category "CommonLisp") (confidence 'high))
+  "Build an action running the thunk FN.
+NEEDS lists requirements (see `init-dwim-cl--needs-p'); AVAILABLE is a thunk
+telling whether the backing feature exists; PREDICATE is an extra check."
+  (init-dwim-make-action
+   :title title
+   :description description
+   :category category
+   :priority priority
+   :confidence confidence
+   :predicate (lambda ()
+                (and (or (null available) (funcall available))
+                     (init-dwim-cl--needs-p needs)
+                     (or (null predicate) (funcall predicate))))
+   :action (lambda ()
+             (when (memq 'connection (ensure-list needs))
+               (init-dwim-cl--require-connection))
+             (funcall fn))))
+
+(defun init-dwim-cl--cmd (command title description priority &rest keys)
+  "Build an action that calls COMMAND interactively.
+COMMAND is a symbol or a list of alternative symbols (the first fbound one is
+used).  KEYS are passed to `init-dwim-cl--make'."
+  (apply #'init-dwim-cl--make title description priority
+         (lambda ()
+           (let ((cmd (init-dwim-cl--first-bound command)))
+             (unless cmd
+               (user-error "%s is unavailable (is the SLY contrib loaded?)" title))
+             (call-interactively cmd)))
+         :available (lambda () (init-dwim-cl--first-bound command))
+         keys))
+
+;;;;; Buffer text
+
+(defun init-dwim-cl--bounds (kind)
+  "Return (BEG . END) for KIND: `region', `defun', `last', `sexp' or `dwim'."
+  (pcase kind
+    ('region (when (use-region-p)
+               (cons (region-beginning) (region-end))))
+    ('defun (save-excursion
+              (end-of-defun)
+              (let ((end (point)))
+                (beginning-of-defun)
+                (cons (point) end))))
+    ('last (save-excursion
+             (let ((end (point)))
+               (backward-sexp)
+               (cons (point) end))))
+    ('sexp (bounds-of-thing-at-point 'sexp))
+    ('dwim (or (init-dwim-cl--bounds 'region)
+               (and (not (bobp))
+                    (memq (char-syntax (char-before)) '(?\) ?\" ?w ?_))
+                    (ignore-errors (init-dwim-cl--bounds 'last)))
+               (init-dwim-cl--bounds 'sexp)
+               (init-dwim-cl--bounds 'defun)))))
+
+(defun init-dwim-cl--form (kind)
+  "Return (STRING BEG END) for the form of KIND, or signal a `user-error'."
+  (let ((b (init-dwim-cl--bounds kind)))
+    (unless b (user-error "No %s at point" kind))
+    (list (buffer-substring-no-properties (car b) (cdr b)) (car b) (cdr b))))
+
+(defun init-dwim-cl--lisp-string (string)
+  "Return STRING as a Lisp string literal."
+  (let ((print-escape-newlines nil)
+        (print-escape-nonascii nil)
+        (print-escape-control-characters nil)
+        (print-length nil)
+        (print-level nil))
+    (prin1-to-string (substring-no-properties string))))
+
+(defun init-dwim-cl--unquote (string)
+  "If STRING is a printed Lisp string, return its contents; else STRING."
+  (if (string-prefix-p "\"" string)
+      (condition-case nil
+          (car (read-from-string string))
+        (error string))
+    string))
+
+(defun init-dwim-cl--comment-lines (value)
+  "Format VALUE as a result comment."
+  (concat ";; => " (replace-regexp-in-string "\n" "\n;;    " value)))
+
+(defun init-dwim-cl--buffer-package ()
+  "Return the Lisp package governing point, or nil."
+  (or (and (fboundp 'sly-current-package)
+           (ignore-errors (sly-current-package)))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (end-of-line)
+          (when (re-search-backward
+                 "^[ \t]*(in-package[ \t\n]+\\(?:#?:\\|'\\|\"\\)?\\([^ \t\n()\"]+\\)"
+                 nil t)
+            (match-string-no-properties 1))))))
+
+(defun init-dwim-cl--buffer-defpackage ()
+  "Return the name of the first package defined in the buffer, or nil."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let ((case-fold-search t))
+        (when (re-search-forward
+               "(\\(?:defpackage\\|uiop:define-package\\|define-package\\)[ \t\n]+\\(?:#?:\\|\"\\)?\\([^ \t\n()\"]+\\)"
+               nil t)
+          (match-string-no-properties 1))))))
+
+(defun init-dwim-cl--defun-name ()
+  "Return the name of the definition around point, or nil."
+  (save-excursion
+    (end-of-line)
+    (beginning-of-defun)
+    (when (looking-at
+           "(\\(?:[[:alnum:]_.-]+:+\\)?def[^ \t\n]*[ \t\n]+(?\\(?:setf[ \t\n]+\\)?\\([^ \t\n()]+\\)")
+      (match-string-no-properties 1))))
+
+(defun init-dwim-cl--insert-template (template)
+  "Insert TEMPLATE at point, indent it and leave point at its first `@@'.
+The marker is swapped for a placeholder symbol while indenting so that the
+indentation matches what the finished code will look like."
+  (let* ((placeholder "init-dwim-cl-point")
+         (idx (string-match "@@" template))
+         (text (if idx
+                   (concat (substring template 0 idx) placeholder
+                           (substring template (+ idx 2)))
+                 template))
+         (start (point-marker))
+         (end (copy-marker (point) t)))
+    (insert text)
+    (indent-region start end)
+    (goto-char start)
+    (if (and idx (search-forward placeholder end t))
+        (delete-region (match-beginning 0) (match-end 0))
+      (goto-char end))
+    (set-marker start nil)
+    (set-marker end nil)))
+
+;;;;; Evaluation in the Lisp image
+
+(defun init-dwim-cl--eval-then (string callback &optional package)
+  "Evaluate STRING in Lisp asynchronously and call CALLBACK with (OUTPUT VALUE).
+Both arguments are strings.  PACKAGE defaults to the buffer's package."
+  (init-dwim-cl--require-connection)
+  (sly-eval-async `(slynk:eval-and-grab-output ,string)
+                  (lambda (result)
+                    (funcall callback
+                             (or (nth 0 result) "")
+                             (or (nth 1 result) "")))
+                  package))
+
+(defun init-dwim-cl--eval-sync (string)
+  "Evaluate STRING in Lisp synchronously and return (OUTPUT VALUE)."
+  (init-dwim-cl--require-connection)
+  (sly-eval `(slynk:eval-and-grab-output ,string)))
+
+(defun init-dwim-cl--eval-list (string)
+  "Evaluate STRING, which must yield a list of strings, and return that list."
+  (let* ((value (cadr (init-dwim-cl--eval-sync string)))
+         (object (condition-case nil
+                     (car (read-from-string value))
+                   (error nil))))
+    (and (listp object) object)))
+
+(defun init-dwim-cl--repl-eval (string)
+  "Evaluate STRING in Lisp with output streaming to the REPL."
+  (init-dwim-cl--require-connection)
+  (sly-interactive-eval string))
+
+(defun init-dwim-cl--show-result (title output value)
+  "Show OUTPUT and VALUE of evaluating TITLE, in the echo area or a buffer."
+  (if (and (string-empty-p output)
+           (not (string-match-p "\n" value))
+           (< (length value) 160))
+      (message "%s => %s" title (if (string-empty-p value) "(no values)" value))
+    (let ((buf (get-buffer-create init-dwim-cl-output-buffer)))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'special-mode) (special-mode))
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert ";; " title "\n")
+          (unless (string-empty-p output)
+            (insert output (if (string-suffix-p "\n" output) "" "\n")))
+          (insert (if (string-empty-p value)
+                      ";; => (no values)"
+                    (init-dwim-cl--comment-lines value))
+                  "\n")
+          (goto-char (point-min))))
+      (display-buffer buf))))
+
+(cl-defun init-dwim-cl--eval-display (title string &key (capture t) callback)
+  "Evaluate STRING in Lisp and display the result under TITLE.
+When CAPTURE is non-nil, trace and error output are captured too.  When
+CALLBACK is given it receives (OUTPUT VALUE) instead of displaying them."
+  (init-dwim-cl--eval-then
+   (if capture
+       (format "(let ((*trace-output* *standard-output*) (*error-output* *standard-output*)) (progn %s))" string)
+     (format "(progn %s)" string))
+   (lambda (output value)
+     (if callback
+         (funcall callback output value)
+       (init-dwim-cl--show-result title output value)))))
+
+(defun init-dwim-cl--ensure-asdf ()
+  "Make sure ASDF is loaded in the Lisp image."
+  (init-dwim-cl--eval-sync "(or (find-package :asdf) (require :asdf))"))
+
+(defun init-dwim-cl--ensure-quicklisp ()
+  "Make sure Quicklisp is loaded in the Lisp image, or signal an error."
+  (init-dwim-cl--ensure-asdf)
+  (init-dwim-cl--eval-sync init-dwim-cl--load-quicklisp-form)
+  (unless (equal (cadr (init-dwim-cl--eval-sync "(and (find-package :ql) t)")) "T")
+    (user-error "Quicklisp is not available in this Lisp image")))
+
+;;;;; Process, REPL and debugger buffers
+
+(defun init-dwim-cl--find-buffer (regexp)
+  "Return the most recent buffer whose name matches REGEXP."
+  (cl-find-if (lambda (b) (string-match-p regexp (buffer-name b)))
+              (buffer-list)))
+
+(defun init-dwim-cl--repl-buffer ()
+  "Return a SLY REPL buffer, or nil."
+  (or (and (fboundp 'sly-mrepl--find-buffer)
+           (ignore-errors (sly-mrepl--find-buffer)))
+      (cl-find-if (lambda (b)
+                    (with-current-buffer b (derived-mode-p 'sly-mrepl-mode)))
+                  (buffer-list))))
+
+(defun init-dwim-cl--debugger-buffers ()
+  "Return the live SLY debugger buffers."
+  (cl-remove-if-not
+   (lambda (b) (with-current-buffer b (derived-mode-p 'sly-db-mode)))
+   (buffer-list)))
+
+(defun init-dwim-cl--last-lisp-buffer ()
+  "Return the most recent Lisp source buffer other than the current one."
+  (cl-find-if (lambda (b)
+                (and (not (eq b (current-buffer)))
+                     (with-current-buffer b (derived-mode-p 'lisp-mode))))
+              (buffer-list)))
+
+(defun init-dwim-cl--send-to-repl (text &optional submit)
+  "Insert TEXT at the SLY REPL prompt; evaluate it when SUBMIT is non-nil."
+  (init-dwim-cl--require-connection)
+  (let ((buf (or (init-dwim-cl--repl-buffer)
+                 (progn (call-interactively #'sly-mrepl)
+                        (init-dwim-cl--repl-buffer)))))
+    (unless buf (user-error "No SLY REPL buffer"))
+    (pop-to-buffer buf)
+    (goto-char (point-max))
+    (insert text)
+    (when (and submit (fboundp 'sly-mrepl-return))
+      (sly-mrepl-return))))
+
+;;;;; Choosing a Lisp implementation
+
+(defun init-dwim-cl--available-lisps ()
+  "Return the Lisp implementations that can be started."
+  (delete-dups
+   (append
+    (when (and (boundp 'sly-lisp-implementations) sly-lisp-implementations)
+      (mapcar (lambda (impl) (symbol-name (car impl))) sly-lisp-implementations))
+    (cl-remove-if-not #'executable-find init-dwim-cl-lisp-candidates))))
+
+(defun init-dwim-cl--start-lisp (choice)
+  "Start SLY with CHOICE, a named implementation or an executable."
+  (let ((named (and (boundp 'sly-lisp-implementations)
+                    (assq (intern choice) sly-lisp-implementations))))
+    (if named
+        (let ((sly-default-lisp (car named)))
+          (call-interactively #'sly))
+      (let ((inferior-lisp-program choice))
+        (call-interactively #'sly)))))
+
+;;;;; Projects, ASDF and Quicklisp
+
+(defun init-dwim-cl--skip-directory-p (dir)
+  "Return non-nil when DIR should not be searched recursively."
+  (string-match-p "/\\(?:\\.git\\|\\.hg\\|node_modules\\|\\.cache\\|_build\\)\\'" dir))
+
+(defun init-dwim-cl--project-files (regexp)
+  "Return project files whose name matches REGEXP."
+  (directory-files-recursively
+   (init-dwim--project-root) regexp nil
+   (lambda (dir) (not (init-dwim-cl--skip-directory-p dir)))))
+
+(defun init-dwim-cl--asd-root ()
+  "Return the directory with the nearest .asd file above the buffer, or nil."
+  (locate-dominating-file
+   default-directory
+   (lambda (dir)
+     (and (file-directory-p dir)
+          (directory-files dir nil "\\`[^.#].*\\.asd\\'")))))
+
+(defun init-dwim-cl--system-dir ()
+  "Return the directory to use as the ASDF root of the current project."
+  (or (init-dwim-cl--asd-root) (init-dwim--project-root)))
+
+(defun init-dwim-cl--asd-files ()
+  "Return the .asd files of the current project."
+  (let ((root (init-dwim--project-root))
+        (dom (init-dwim-cl--asd-root)))
+    (delete-dups
+     (mapcar #'expand-file-name
+             (append (when dom (directory-files dom t "\\`[^.#].*\\.asd\\'"))
+                     (file-expand-wildcards (expand-file-name "*.asd" root))
+                     (file-expand-wildcards (expand-file-name "*/*.asd" root)))))))
+
+(defun init-dwim-cl--asd-systems (file)
+  "Return the names of the systems defined in the .asd FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (goto-char (point-min))
+    (let ((case-fold-search t)
+          names)
+      (while (re-search-forward
+              "^[ \t]*(\\(?:asdf\\(?:/defsystem\\)?:\\)?defsystem[ \t\n]+\\(?:#?:\\|\"\\)?\\([^ \t\n\"()]+\\)"
+              nil t)
+        (push (downcase (match-string-no-properties 1)) names))
+      (or (nreverse names) (list (file-name-base file))))))
+
+(defvar init-dwim-cl--systems-cache nil
+  "Cache of (ROOT TIME SYSTEMS) for `init-dwim-cl--project-systems'.")
+
+(defun init-dwim-cl--project-systems ()
+  "Return the ASDF system names defined in the current project (cached)."
+  (let ((root (init-dwim--project-root)))
+    (if (and init-dwim-cl--systems-cache
+             (equal (car init-dwim-cl--systems-cache) root)
+             (< (float-time (time-since (cadr init-dwim-cl--systems-cache))) 5))
+        (nth 2 init-dwim-cl--systems-cache)
+      (let ((systems (delete-dups
+                      (apply #'append
+                             (mapcar #'init-dwim-cl--asd-systems
+                                     (init-dwim-cl--asd-files))))))
+        (setq init-dwim-cl--systems-cache (list root (current-time) systems))
+        systems))))
+
+(defun init-dwim-cl--default-system ()
+  "Return the most likely primary system of the current project."
+  (let ((systems (init-dwim-cl--project-systems))
+        (dirname (downcase (file-name-nondirectory
+                            (directory-file-name (init-dwim--project-root))))))
+    (or (car (member dirname systems))
+        (cl-find-if-not (lambda (s) (string-match-p "/" s)) systems)
+        (car systems))))
+
+(defun init-dwim-cl--read-system (&optional prompt)
+  "Read one of the project's systems; ask only when there is a choice."
+  (let ((systems (init-dwim-cl--project-systems)))
+    (cond
+     ((null systems) (read-string (or prompt "System: ")))
+     ((null (cdr systems)) (car systems))
+     (t (completing-read (or prompt "System: ") systems nil nil nil nil
+                         (init-dwim-cl--default-system))))))
+
+(defun init-dwim-cl--read-any-system (&optional prompt)
+  "Read any known system name, using the Lisp image when connected."
+  (let ((candidates
+         (delete-dups
+          (append (init-dwim-cl--project-systems)
+                  (when (init-dwim-cl--connected-p)
+                    (ignore-errors
+                      (init-dwim-cl--eval-list
+                       "(if (find-package :ql) (funcall (intern \"LIST-LOCAL-SYSTEMS\" :ql)) nil)")))))))
+    (completing-read (or prompt "System: ") candidates nil nil nil nil
+                     (init-dwim-cl--default-system))))
+
+(defun init-dwim-cl--test-systems-for (system)
+  "Return the project systems that look like test systems of SYSTEM."
+  (cl-remove-if-not
+   (lambda (s) (and (string-prefix-p system s) (string-match-p "test" s)))
+   (init-dwim-cl--project-systems)))
+
+(defun init-dwim-cl--asdf-repl (format-string &optional system)
+  "Evaluate FORMAT-STRING, with SYSTEM as its string argument, in the REPL."
+  (init-dwim-cl--ensure-asdf)
+  (init-dwim-cl--repl-eval
+   (format format-string (init-dwim-cl--lisp-string
+                          (or system (init-dwim-cl--read-system))))))
+
+(defun init-dwim-cl--quicklisp-p ()
+  "Return non-nil when a Quicklisp installation is found in the home directory."
+  (file-exists-p (expand-file-name "~/quicklisp/setup.lisp")))
+
+(defun init-dwim-cl--lisp-program ()
+  "Return the Lisp executable used for batch runs, or nil."
+  (let* ((cmd (or (and (boundp 'inferior-lisp-program) inferior-lisp-program) "sbcl"))
+         (prog (car (split-string-and-unquote cmd))))
+    (or (and prog (executable-find prog))
+        (executable-find "sbcl"))))
+
+(cl-defun init-dwim-cl--batch-command (forms &key quicklisp registry)
+  "Return a shell command evaluating FORMS (strings) in a fresh Lisp image.
+When QUICKLISP is non-nil Quicklisp is loaded first; REGISTRY is a directory
+registered as an ASDF source tree."
+  (let* ((cmd (or (and (boundp 'inferior-lisp-program) inferior-lisp-program) "sbcl"))
+         (words (split-string-and-unquote cmd))
+         (program (or (init-dwim-cl--lisp-program) (user-error "No Lisp executable found")))
+         (name (file-name-nondirectory program))
+         (extra (mapconcat #'shell-quote-argument (cdr words) " "))
+         (all (append
+               (list "(require :asdf)")
+               (when registry
+                 (list (format "(asdf:initialize-source-registry (list :source-registry (list :tree (pathname %s)) :inherit-configuration))"
+                               (init-dwim-cl--lisp-string (file-name-as-directory registry)))))
+               (when quicklisp (list init-dwim-cl--load-quicklisp-form))
+               forms))
+         (evals (mapconcat (lambda (f) (concat "--eval " (shell-quote-argument f)))
+                           all " ")))
+    (cond
+     ((string-match-p "\\`ccl" name)
+      (format "%s %s --batch %s" (shell-quote-argument program) extra evals))
+     ((string-match-p "\\`ecl" name)
+      (format "%s %s --norc %s --eval '(ext:quit)'" (shell-quote-argument program) extra evals))
+     ((string-match-p "\\`abcl" name)
+      (format "%s %s --noinform --batch %s" (shell-quote-argument program) extra evals))
+     (t
+      (format "%s --noinform %s --non-interactive %s"
+              (shell-quote-argument program) extra evals)))))
+
+(cl-defun init-dwim-cl--run-batch (forms title &key quicklisp)
+  "Run FORMS in a fresh Lisp image from the project's ASDF root; show output."
+  (let* ((default-directory (init-dwim-cl--system-dir))
+         (command (init-dwim-cl--batch-command
+                   forms :quicklisp quicklisp
+                   :registry (init-dwim--project-root)))
+         (compilation-buffer-name-function
+          (lambda (_mode) (format "*CL %s*" title))))
+    (compile command)))
+
+;;;;; Tests
+
+(defun init-dwim-cl--framework-in-buffer ()
+  "Return the test framework mentioned in the current buffer, or nil."
+  (let ((case-fold-search t))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (cl-loop for (framework . regexp) in init-dwim-cl--test-framework-regexps
+                 when (progn (goto-char (point-min))
+                             (re-search-forward regexp nil t))
+                 return framework)))))
+
+(defun init-dwim-cl--test-framework ()
+  "Return the test framework in use (buffer first, then the .asd files)."
+  (or (init-dwim-cl--framework-in-buffer)
+      (cl-some (lambda (file)
+                 (with-temp-buffer
+                   (insert-file-contents file)
+                   (init-dwim-cl--framework-in-buffer)))
+               (init-dwim-cl--asd-files))))
+
+(defun init-dwim-cl--test-at-point ()
+  "Return the name of the test definition around point, or nil."
+  (save-excursion
+    (end-of-line)
+    (beginning-of-defun)
+    (when (looking-at init-dwim-cl--test-def-regexp)
+      (match-string-no-properties 1))))
+
+(defun init-dwim-cl--buffer-tests ()
+  "Return the names of all tests defined in the buffer."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let (names)
+        (while (re-search-forward init-dwim-cl--test-def-regexp nil t)
+          (push (match-string-no-properties 1) names))
+        (nreverse names)))))
+
+(defun init-dwim-cl--buffer-suites ()
+  "Return the names of the FiveAM suites defined in the buffer."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let (names)
+        (while (re-search-forward
+                "^(\\(?:[[:alnum:]_.-]+:+\\)?def-suite\\*?[ \t\n]+\\([^ \t\n()]+\\)" nil t)
+          (push (match-string-no-properties 1) names))
+        (nreverse names)))))
+
+(defun init-dwim-cl--current-suite ()
+  "Return the suite selected by the governing `in-suite' form, or nil."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (let ((rx "^(\\(?:[[:alnum:]_.-]+:+\\)?in-suite\\*?[ \t\n]+\\([^ \t\n()]+\\)"))
+        (end-of-line)
+        (or (and (re-search-backward rx nil t) (match-string-no-properties 1))
+            (progn (goto-char (point-min))
+                   (and (re-search-forward rx nil t)
+                        (match-string-no-properties 1))))))))
+
+(defun init-dwim-cl--qualify (name)
+  "Qualify NAME with the buffer's package unless it already has a prefix."
+  (let ((pkg (init-dwim-cl--buffer-package)))
+    (if (or (null pkg) (string-match-p ":" name))
+        name
+      (format "%s::%s" pkg name))))
+
+(defun init-dwim-cl--test-form (framework name)
+  "Return the Lisp form running the test NAME with FRAMEWORK."
+  (pcase framework
+    ('parachute  (format "(parachute:test '%s)" name))
+    ('rove       (format "(rove:run-test '%s)" name))
+    ('fiasco     (format "(fiasco:run-tests '%s)" name))
+    ('lisp-unit2 (format "(lisp-unit2:run-tests :tests '(%s))" name))
+    (_           (format "(fiveam:run! '%s)" name))))
+
+(defun init-dwim-cl--test-skeleton (framework name)
+  "Return a test skeleton named NAME for FRAMEWORK."
+  (pcase framework
+    ('parachute  (format "(define-test %s\n  (is equal nil nil))\n" name))
+    ('rove       (format "(deftest %s\n  (ok (equal nil nil)))\n" name))
+    ('fiasco     (format "(deftest %s ()\n  (is (equal nil nil)))\n" name))
+    ('lisp-unit2 (format "(define-test %s (:tags '(:unit))\n  (assert-equal nil nil))\n" name))
+    (_           (format "(test %s\n  (is (equal nil nil)))\n" name))))
+
+(defvar init-dwim-cl--last-test nil
+  "The Lisp form of the last test run through init-dwim.")
+
+(defun init-dwim-cl--run-test-form (form)
+  "Remember FORM as the last test and evaluate it in the REPL."
+  (setq init-dwim-cl--last-test form)
+  (init-dwim-cl--repl-eval form))
+
+(defun init-dwim-cl--counterpart-files ()
+  "Return the test (or implementation) files matching the current file."
+  (let* ((file (buffer-file-name))
+         (base (file-name-base file))
+         (marker "\\(?:\\`test-\\|[-._]tests?\\'\\)")
+         (testp (string-match-p marker base))
+         (stem (replace-regexp-in-string marker "" base))
+         (regexp (if testp
+                     (format "\\`%s\\.\\(?:lisp\\|cl\\)\\'" (regexp-quote stem))
+                   (format "\\`\\(?:test-%s\\|%s[-._]tests?\\)\\.\\(?:lisp\\|cl\\)\\'"
+                           (regexp-quote base) (regexp-quote base)))))
+    (cl-remove file (init-dwim-cl--project-files regexp) :test #'equal)))
+
+;;;;; Lisp-aware editing
+
+(defun init-dwim-cl--rename-symbol ()
+  "Rename the symbol at point everywhere in the buffer (or in the region)."
+  (let* ((old (or (init-dwim--symbol-string) (user-error "No symbol at point")))
+         (new (read-string (format "Rename `%s' to: " old) old))
+         (regexp (concat "\\_<" (regexp-quote old) "\\_>"))
+         (case-fold-search t)
+         (count 0))
+    (when (string-empty-p new) (user-error "Empty name"))
+    (save-excursion
+      (save-restriction
+        (when (use-region-p)
+          (narrow-to-region (region-beginning) (region-end)))
+        (goto-char (point-min))
+        (while (re-search-forward regexp nil t)
+          (replace-match new t t)
+          (cl-incf count))))
+    (message "Renamed %d occurrence(s): %s -> %s" count old new)))
+
+(defun init-dwim-cl--toggle-reader-skip (kind)
+  "Toggle a `#+(or)' reader conditional in front of the form of KIND."
+  (let ((b (or (init-dwim-cl--bounds kind) (user-error "No form at point"))))
+    (save-excursion
+      (goto-char (car b))
+      (if (eq kind 'defun)
+          ;; Keep the opening paren in column 0 so `beginning-of-defun' works.
+          (if (and (= 0 (save-excursion (forward-line -1)))
+                   (save-excursion (forward-line -1)
+                                   (looking-at "#\\+(or)[ \t]*$")))
+              (progn (forward-line -1)
+                     (delete-region (point) (progn (forward-line 1) (point))))
+            (insert "#+(or)\n"))
+        (if (looking-at "#\\+(or)[ \t\n]*")
+            (replace-match "")
+          (insert "#+(or) "))))))
+
+(defun init-dwim-cl--wrap-form (name)
+  "Wrap the region or sexp at point with the wrapper called NAME."
+  (let* ((spec (cdr (assoc name init-dwim-cl--wrappers)))
+         (b (or (init-dwim-cl--bounds 'region)
+                (init-dwim-cl--bounds 'sexp)
+                (user-error "No form to wrap")))
+         (start (copy-marker (car b)))
+         (end (copy-marker (cdr b) t)))
+    (save-excursion
+      (goto-char end)
+      (insert (cadr spec))
+      (goto-char start)
+      (insert (car spec))
+      (indent-region start end))
+    (goto-char start)
+    (set-marker start nil)
+    (set-marker end nil)))
+
+(defun init-dwim-cl--defpackage-template (name)
+  "Return a defpackage plus in-package skeleton for NAME."
+  (format "(defpackage #:%s\n  (:use #:cl)\n  (:export @@))\n\n(in-package #:%s)\n" name name))
+
+(defun init-dwim-cl--defsystem-template (name)
+  "Return a defsystem skeleton for NAME."
+  (format "(asdf:defsystem #:%s\n  :description \"Describe %s here\"\n  :author \"%s\"\n  :license \"MIT\"\n  :version \"0.0.1\"\n  :serial t\n  :depends-on ()\n  :pathname \"src/\"\n  :components ((:file \"package\")\n               (:file \"%s\"))\n  :in-order-to ((asdf:test-op (asdf:test-op #:%s/tests))))\n"
+          name name (user-full-name) name name))
+
+(defun init-dwim-cl--open-first (files what)
+  "Visit one of FILES (asking when there are several); WHAT names them."
+  (cond ((null files) (user-error "No %s found" what))
+        ((null (cdr files)) (find-file (car files)))
+        (t (find-file (completing-read (format "%s: " what) files nil t)))))
+
+;;;; 3. Action builders
+
+;;;;; Lifecycle: starting, connecting, switching, process buffers
+
+(defun init-dwim-cl--lifecycle-actions ()
+  "Actions to start, stop and switch SLY connections."
+  (list
+   (init-dwim-cl--make
+    "Start SLY" "Start an inferior Lisp and connect SLY" 100
+    (lambda () (call-interactively #'sly))
+    :needs 'disconnected :available (lambda () (fboundp 'sly)))
+
+   (init-dwim-cl--make
+    "Start SLY with another Lisp" "Choose the Lisp implementation to start" 97
+    (lambda ()
+      (let ((choice (completing-read
+                     "Lisp implementation: "
+                     (or (init-dwim-cl--available-lisps)
+                         (user-error "No Lisp implementation found"))
+                     nil nil nil nil
+                     (car (init-dwim-cl--available-lisps)))))
+        (init-dwim-cl--start-lisp choice)))
+    :needs nil :available (lambda () (fboundp 'sly)))
+
+   (init-dwim-cl--make
+    "Set default Lisp program" "Choose the implementation `M-x sly' starts from now on" 45
+    (lambda ()
+      (let ((choice (completing-read "Default Lisp: "
+                                     (init-dwim-cl--available-lisps) nil nil)))
+        (setq inferior-lisp-program choice)
+        (message "inferior-lisp-program is now %s" choice)))
+    :needs nil :available (lambda () (init-dwim-cl--available-lisps)))
+
+   (init-dwim-cl--cmd 'sly-connect "Connect to Slynk server"
+                      "Attach to an already running Slynk (host and port)" 70
+                      :needs nil)
+
+   (init-dwim-cl--cmd 'sly-restart-inferior-lisp "Restart Lisp"
+                      "Kill and restart the inferior Lisp process" 66)
+
+   (init-dwim-cl--cmd 'sly-quit-lisp "Quit SLY"
+                      "Disconnect SLY and quit the Lisp image" 40)
+
+   (init-dwim-cl--cmd 'sly-disconnect "Disconnect SLY"
+                      "Close the current connection, leaving the Lisp running" 38)
+
+   (init-dwim-cl--cmd 'sly-disconnect-all "Disconnect all SLY connections"
+                      "Close every SLY connection" 30 :confidence 'low)
+
+   (init-dwim-cl--cmd 'sly-list-connections "List SLY connections"
+                      "Show all connections and their state" 44)
+
+   (init-dwim-cl--cmd 'sly-next-connection "Next SLY connection"
+                      "Make the next connection the default" 52
+                      :needs 'multi-connection)
+
+   (init-dwim-cl--cmd 'sly-prev-connection "Previous SLY connection"
+                      "Make the previous connection the default" 51
+                      :needs 'multi-connection)
+
+   (init-dwim-cl--make
+    "Go to REPL" "Switch to the SLY REPL" 95
+    (lambda () (call-interactively #'sly-mrepl))
+    :available (lambda () (fboundp 'sly-mrepl))
+    :predicate (lambda () (not (init-dwim-cl--repl-p))))
+
+   (init-dwim-cl--cmd 'sly-mrepl-new "New REPL"
+                      "Open an additional REPL on the current connection" 55)
+
+   (init-dwim-cl--cmd 'sly-interrupt "Interrupt Lisp"
+                      "Interrupt the Lisp evaluation that is running" 64)
+
+   (init-dwim-cl--cmd 'sly-scratch "Open Lisp scratch buffer"
+                      "Pop to a *sly-scratch* buffer for quick experiments" 42)
+
+   (init-dwim-cl--make
+    "Show Lisp implementation" "Echo the implementation, version and platform" 33
+    (lambda ()
+      (let ((info (cadr (init-dwim-cl--eval-sync
+                         "(format nil \"~A ~A on ~A (~A)\" (lisp-implementation-type) (lisp-implementation-version) (machine-type) (software-type))"))))
+        (message "%s" (init-dwim-cl--unquote info)))))
+
+   (init-dwim-cl--make
+    "Show Lisp process buffer" "Pop to the buffer holding the Lisp process output" 36
+    (lambda () (pop-to-buffer (init-dwim-cl--find-buffer "\\*\\(?:sly-\\)?inferior-lisp")))
+    :needs nil
+    :predicate (lambda () (init-dwim-cl--find-buffer "\\*\\(?:sly-\\)?inferior-lisp")))
+
+   (init-dwim-cl--make
+    "Show SLY events buffer" "Pop to the protocol log, useful when debugging SLY itself" 28
+    (lambda () (pop-to-buffer (init-dwim-cl--find-buffer "\\*sly-events")))
+    :needs nil :confidence 'low
+    :predicate (lambda () (init-dwim-cl--find-buffer "\\*sly-events")))
+
+   (init-dwim-cl--make
+    "Enable SLY mode in buffer" "Turn on `sly-mode' for this Lisp buffer" 80
+    (lambda () (sly-mode 1))
+    :needs nil
+    :available (lambda () (fboundp 'sly-mode))
+    :predicate (lambda () (and (init-dwim-cl--lisp-p)
+                               (not (bound-and-true-p sly-mode)))))
+
+   (init-dwim-cl--cmd 'sly-autodoc-mode "Toggle autodoc"
+                      "Show argument lists in the echo area while typing" 37
+                      :needs nil)
+
+   (init-dwim-cl--make
+    "Start inferior Lisp (no SLY)" "Fall back to `run-lisp' when SLY is not installed" 60
+    (lambda () (call-interactively #'run-lisp))
+    :needs nil
+    :available (lambda () (and (not (fboundp 'sly)) (fboundp 'run-lisp))))
+
+   (init-dwim-cl--make
+    "Jump to debugger" "Pop to the SLY debugger buffer that is waiting" 96
+    (lambda () (pop-to-buffer (car (init-dwim-cl--debugger-buffers))))
+    :needs nil
+    :predicate (lambda () (and (not (init-dwim-cl--debugger-p))
+                               (init-dwim-cl--debugger-buffers)))
+    :category "CL Debugger")))
+
+;;;;; Evaluation
+
+(defun init-dwim-cl--eval-actions ()
+  "Actions that evaluate code in the Lisp image."
+  (list
+   (init-dwim-cl--cmd 'sly-eval-defun "Eval defun"
+                      "Evaluate the top-level form at point" 92)
+
+   (init-dwim-cl--cmd 'sly-eval-last-expression "Eval last expression"
+                      "Evaluate the expression before point" 90)
+
+   (init-dwim-cl--cmd 'sly-eval-region "Eval region"
+                      "Evaluate the active region in the Lisp image" 87
+                      :needs '(connection region))
+
+   (init-dwim-cl--make
+    "Eval buffer" "Evaluate the whole buffer in the Lisp image" 84
+    (lambda ()
+      (if (fboundp 'sly-eval-buffer)
+          (sly-eval-buffer)
+        (sly-eval-region (point-min) (point-max))))
+    :available (lambda () (fboundp 'sly-eval-region)))
+
+   (init-dwim-cl--make
+    "Eval form to output buffer"
+    "Evaluate the region, previous sexp or defun; show output and values in a buffer" 80
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (init-dwim-cl--eval-display "Eval" str)))
+    :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--cmd 'sly-interactive-eval "Eval expression..."
+                      "Read a Lisp expression from the minibuffer and evaluate it" 74)
+
+   (init-dwim-cl--cmd 'sly-eval-print-last-expression "Eval and insert result"
+                      "Evaluate the previous sexp and print the value into the buffer" 72)
+
+   (init-dwim-cl--cmd 'sly-pprint-eval-last-expression "Eval and pretty-print"
+                      "Evaluate the previous sexp and pretty-print the value" 71)
+
+   (init-dwim-cl--make
+    "Eval and insert result as comment"
+    "Evaluate the form and append \";; => value\" below it" 73
+    (lambda ()
+      (cl-destructuring-bind (str _beg end) (init-dwim-cl--form 'dwim)
+        (let ((buf (current-buffer))
+              (pos (copy-marker end)))
+          (init-dwim-cl--eval-display
+           "Eval" str
+           :callback
+           (lambda (_output value)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (save-excursion
+                   (goto-char pos)
+                   (end-of-line)
+                   (insert "\n" (init-dwim-cl--comment-lines value)))))
+             (set-marker pos nil))))))
+    :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Eval and replace with result"
+    "Replace the form with the printed value of evaluating it" 58
+    (lambda ()
+      (cl-destructuring-bind (str beg end) (init-dwim-cl--form 'dwim)
+        (let ((buf (current-buffer))
+              (b (copy-marker beg))
+              (e (copy-marker end)))
+          (init-dwim-cl--eval-display
+           "Eval" str
+           :capture nil
+           :callback
+           (lambda (_output value)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (save-excursion
+                   (delete-region b e)
+                   (goto-char b)
+                   (insert value))))
+             (set-marker b nil)
+             (set-marker e nil))))))
+    :confidence 'medium
+    :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Eval and copy result" "Evaluate the form and put its printed value on the kill ring" 70
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (init-dwim-cl--eval-display
+         "Eval" str :capture nil
+         :callback (lambda (_output value)
+                     (kill-new value)
+                     (message "Copied: %s" value)))))
+    :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Time form" "Evaluate the form under `time' and show the report" 78
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (init-dwim-cl--eval-display "Time" (format "(time %s)" str))))
+    :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Time form N times" "Benchmark the form by running it N times under `time'" 60
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (let ((n (read-number "Repetitions: " 1000)))
+          (init-dwim-cl--eval-display
+           (format "Time x%d" n)
+           (format "(time (dotimes (#:i %d) %s))" (truncate n) str)))))
+    :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Profile form (SBCL)" "Run the form under sb-sprof and show a flat report" 55
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (unless (string-match-p
+                 "SBCL" (cadr (init-dwim-cl--eval-sync "(lisp-implementation-type)")))
+          (user-error "Statistical profiling here needs SBCL"))
+        (init-dwim-cl--eval-sync "(or (find-package :sb-sprof) (require :sb-sprof))")
+        (init-dwim-cl--eval-display
+         "Profile"
+         (format "(sb-sprof:with-profiling (:max-samples 40000 :report :flat :mode :cpu) %s)" str))))
+    :available (lambda () (fboundp 'sly-eval-async))
+    :confidence 'medium)
+
+   (init-dwim-cl--make
+    "Send form to REPL" "Copy the form to the REPL prompt so you can edit it before running" 66
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (init-dwim-cl--send-to-repl str)))
+    :category "CL REPL")
+
+   (init-dwim-cl--make
+    "Send form to REPL and run" "Copy the form to the REPL prompt and evaluate it there" 67
+    (lambda ()
+      (cl-destructuring-bind (str _beg _end) (init-dwim-cl--form 'dwim)
+        (init-dwim-cl--send-to-repl str t)))
+    :category "CL REPL")))
+
+;;;;; Compilation
+
+(defun init-dwim-cl--compile-actions ()
+  "Actions that compile and load code, and handle compiler notes."
+  (list
+   (init-dwim-cl--cmd 'sly-compile-defun "Compile defun"
+                      "Compile the top-level form at point" 88)
+
+   (init-dwim-cl--cmd 'sly-compile-region "Compile region"
+                      "Compile the active region" 86 :needs '(connection region))
+
+   (init-dwim-cl--cmd 'sly-compile-file "Compile file"
+                      "Compile the file of this buffer without loading it" 83
+                      :needs '(connection file))
+
+   (init-dwim-cl--cmd 'sly-compile-and-load-file "Compile and load file"
+                      "Compile the file of this buffer and load the result" 86
+                      :needs '(connection file))
+
+   (init-dwim-cl--make
+    "Save, compile and load file" "Save the buffer, then compile and load it" 85
+    (lambda ()
+      (save-buffer)
+      (call-interactively #'sly-compile-and-load-file))
+    :needs '(connection file)
+    :available (lambda () (fboundp 'sly-compile-and-load-file)))
+
+   (init-dwim-cl--make
+    "Load file" "Load the source file of this buffer into the Lisp image" 82
+    (lambda () (sly-load-file (buffer-file-name)))
+    :needs '(connection file)
+    :available (lambda () (fboundp 'sly-load-file)))
+
+   (init-dwim-cl--make
+    "Toggle compile and load on save"
+    "Compile and load this file automatically every time it is saved" 40
+    (lambda ()
+      (if (memq #'init-dwim-cl--compile-on-save after-save-hook)
+          (progn (remove-hook 'after-save-hook #'init-dwim-cl--compile-on-save t)
+                 (message "Compile on save disabled"))
+        (add-hook 'after-save-hook #'init-dwim-cl--compile-on-save nil t)
+        (message "Compile on save enabled")))
+    :needs 'file)
+
+   (init-dwim-cl--cmd 'sly-list-compiler-notes "List compiler notes"
+                      "Show every compiler note of the last compilation" 59)
+
+   (init-dwim-cl--cmd 'sly-next-note "Next compiler note"
+                      "Jump to the next compiler note in the buffer" 58 :needs nil)
+
+   (init-dwim-cl--cmd 'sly-previous-note "Previous compiler note"
+                      "Jump to the previous compiler note in the buffer" 57 :needs nil)
+
+   (init-dwim-cl--cmd 'sly-remove-notes "Remove compiler notes"
+                      "Clear the compiler note highlights in this buffer" 56 :needs nil)
+
+   (init-dwim-cl--cmd 'sly-undefine-function "Undefine function"
+                      "Remove the function definition of a symbol (fmakunbound)" 30
+                      :confidence 'low)))
+
+(defun init-dwim-cl--compile-on-save ()
+  "Compile and load the current Lisp file; used as `after-save-hook'."
+  (when (and (derived-mode-p 'lisp-mode)
+             (init-dwim-cl--connected-p)
+             (buffer-file-name)
+             (fboundp 'sly-compile-and-load-file))
+    (call-interactively #'sly-compile-and-load-file)))
+
+;;;;; Navigation and cross-references
+
+(defun init-dwim-cl--navigation-actions ()
+  "Actions to find definitions and cross-references."
+  (list
+   (init-dwim-cl--cmd 'sly-edit-definition "Find definition"
+                      "Jump to the definition of the symbol at point" 80)
+
+   (init-dwim-cl--cmd 'sly-edit-definition-other-window "Find definition other window"
+                      "Jump to the definition in another window" 70)
+
+   (init-dwim-cl--cmd 'sly-pop-find-definition-stack "Pop back from definition"
+                      "Return to where the last definition jump started" 68
+                      :needs nil)
+
+   (init-dwim-cl--cmd 'sly-who-calls "Who calls"
+                      "List the callers of the function at point" 74)
+
+   (init-dwim-cl--cmd 'sly-calls-who "Calls who"
+                      "List the functions called by the function at point" 66)
+
+   (init-dwim-cl--cmd 'sly-who-references "Who references"
+                      "List the code that references the variable at point" 64)
+
+   (init-dwim-cl--cmd 'sly-who-binds "Who binds"
+                      "List the code that binds the special variable at point" 50)
+
+   (init-dwim-cl--cmd 'sly-who-sets "Who sets"
+                      "List the code that assigns the variable at point" 50)
+
+   (init-dwim-cl--cmd 'sly-who-macroexpands "Who macroexpands"
+                      "List the code that expands the macro at point" 50)
+
+   (init-dwim-cl--cmd 'sly-who-specializes "Who specializes"
+                      "List the methods specialized on the class at point" 50)
+
+   (init-dwim-cl--cmd 'sly-apropos "Apropos"
+                      "Search the Lisp image for symbols matching a pattern" 60)
+
+   (init-dwim-cl--cmd 'sly-apropos-all "Apropos (all packages)"
+                      "Apropos including internal and non-exported symbols" 40)
+
+   (init-dwim-cl--cmd 'sly-apropos-package "Apropos in package"
+                      "List the symbols of one package" 40)
+
+   (init-dwim-cl--make
+    "List top-level definitions" "Occur listing of the def* forms in this buffer" 56
+    (lambda () (occur "^(\\(?:[[:alnum:]_.-]+:+\\)?\\(?:def\\|define-\\)[^ \t\n]*[ \t\n]+"))
+    :needs nil)))
+
+;;;;; Documentation and introspection
+
+(defun init-dwim-cl--doc-actions ()
+  "Actions that describe, expand and inspect things in the Lisp image."
+  (list
+   (init-dwim-cl--cmd 'sly-describe-symbol "Describe symbol"
+                      "Show documentation for the symbol at point" 78)
+
+   (init-dwim-cl--cmd 'sly-describe-function "Describe function"
+                      "Show the documentation of the function at point" 72)
+
+   (init-dwim-cl--cmd '(sly-autodoc-manually sly-show-arglist) "Arglist at point"
+                      "Show the argument list of the function at point" 76)
+
+   (init-dwim-cl--cmd '(sly-documentation-lookup sly-hyperdoc-lookup hyperspec-lookup)
+                      "Look up in CLHS" "Open the HyperSpec entry for the symbol at point" 66
+                      :needs nil)
+
+   (init-dwim-cl--make
+    "Search CLHS online" "Search the web for the HyperSpec entry of the symbol at point" 40
+    (lambda ()
+      (browse-url (format "https://duckduckgo.com/?q=%s"
+                          (url-hexify-string
+                           (format "clhs %s" (init-dwim--symbol-string))))))
+    :needs 'symbol :available (lambda () (fboundp 'browse-url)))
+
+   (init-dwim-cl--make
+    "Search Quickdocs" "Search Quickdocs for a Common Lisp library" 30
+    (lambda ()
+      (let ((q (read-string "Search Quickdocs: " (init-dwim--symbol-string))))
+        (browse-url (format "https://quickdocs.org/-/search?q=%s" (url-hexify-string q)))))
+    :needs nil :available (lambda () (fboundp 'browse-url)))
+
+   (init-dwim-cl--cmd 'sly-disassemble-symbol "Disassemble"
+                      "Show the machine code of the function at point" 52)
+
+   (init-dwim-cl--cmd 'sly-macroexpand-1 "Macroexpand-1"
+                      "Expand the macro form at point once" 70)
+
+   (init-dwim-cl--cmd 'sly-macroexpand-all "Macroexpand all"
+                      "Fully expand every macro in the form at point" 66)
+
+   (init-dwim-cl--cmd 'sly-compiler-macroexpand-1 "Compiler-macroexpand-1"
+                      "Expand the compiler macro form at point once" 40)
+
+   (init-dwim-cl--cmd 'sly-format-string-expand "Expand format string"
+                      "Show the code a `format' control string expands to" 35)
+
+   (init-dwim-cl--cmd 'macrostep-expand "Macrostep expand"
+                      "Expand macros step by step in place (sly-macrostep)" 68
+                      :needs nil)
+
+   (init-dwim-cl--make
+    "Show qualified symbol" "Echo and copy the package-qualified name of the symbol at point" 38
+    (lambda ()
+      (let* ((sym (replace-regexp-in-string "\\`.*::?" "" (init-dwim--symbol-string)))
+             (form (format "(let ((s (find-symbol (string-upcase %s)))) (if s (let ((*package* (find-package :keyword))) (prin1-to-string s)) :not-found))"
+                           (init-dwim-cl--lisp-string sym)))
+             (value (cadr (init-dwim-cl--eval-sync form))))
+        (when (equal value ":NOT-FOUND")
+          (user-error "Symbol %s is not interned in the current package" sym))
+        (let ((qualified (downcase (init-dwim-cl--unquote value))))
+          (kill-new qualified)
+          (message "Copied: %s" qualified))))
+    :needs '(connection symbol))
+
+   (init-dwim-cl--make
+    "Show current package" "Echo the Lisp package governing point" 34
+    (lambda () (message "Package: %s" (or (init-dwim-cl--buffer-package) "unknown")))
+    :needs nil)
+
+   (init-dwim-cl--make
+    "Copy current package" "Copy the name of the package governing point" 33
+    (lambda ()
+      (let ((pkg (or (init-dwim-cl--buffer-package) (user-error "No package found"))))
+        (kill-new pkg)
+        (message "Copied: %s" pkg)))
+    :needs nil)))
+
+(defun init-dwim-cl--inspect-actions ()
+  "Actions that open the SLY inspector on things."
+  (list
+   (init-dwim-cl--cmd 'sly-inspect "Inspect value"
+                      "Evaluate an expression and inspect the result" 75)
+
+   (init-dwim-cl--make
+    "Inspect symbol" "Inspect the symbol at point as an object" 54
+    (lambda () (sly-inspect (format "'%s" (init-dwim--symbol-string))))
+    :needs '(connection symbol) :available (lambda () (fboundp 'sly-inspect)))
+
+   (init-dwim-cl--make
+    "Inspect class" "Inspect the class named by the symbol at point" 50
+    (lambda () (sly-inspect (format "(find-class '%s)" (init-dwim--symbol-string))))
+    :needs '(connection symbol) :available (lambda () (fboundp 'sly-inspect)))
+
+   (init-dwim-cl--make
+    "Inspect function object" "Inspect the function named by the symbol at point" 49
+    (lambda () (sly-inspect (format "(fdefinition '%s)" (init-dwim--symbol-string))))
+    :needs '(connection symbol) :available (lambda () (fboundp 'sly-inspect)))
+
+   (init-dwim-cl--make
+    "Inspect package" "Choose a package and inspect it" 45
+    (lambda ()
+      (let* ((names (init-dwim-cl--eval-list
+                     "(sort (mapcar #'package-name (list-all-packages)) #'string<)"))
+             (name (completing-read "Package: " names nil t nil nil
+                                    (init-dwim-cl--buffer-package))))
+        (sly-inspect (format "(find-package %s)" (init-dwim-cl--lisp-string name)))))
+    :available (lambda () (fboundp 'sly-inspect)))
+
+   (init-dwim-cl--make
+    "Inspect last REPL value" "Inspect `*', the value of the last REPL evaluation" 60
+    (lambda () (sly-inspect "*"))
+    :available (lambda () (fboundp 'sly-inspect)))))
+
+;;;;; Tracing, stickers, threads and runtime introspection
+
+(defun init-dwim-cl--runtime-actions ()
+  "Actions for tracing, stickers, threads and runtime introspection."
+  (list
+   (init-dwim-cl--cmd 'sly-toggle-trace-fdefinition "Trace function"
+                      "Toggle tracing of the function at point" 62)
+
+   (init-dwim-cl--cmd 'sly-trace-dialog "Trace dialog"
+                      "Open the dialog listing traced functions and their calls" 58)
+
+   (init-dwim-cl--cmd 'sly-untrace-all "Untrace all"
+                      "Stop tracing every function" 50)
+
+   (init-dwim-cl--cmd 'sly-stickers-dwim "Sticker: place or inspect"
+                      "Place a sticker on the sexp at point, or inspect it" 64)
+
+   (init-dwim-cl--cmd 'sly-stickers-replay "Stickers: replay recordings"
+                      "Step through what the stickers recorded" 49)
+
+   (init-dwim-cl--cmd 'sly-stickers-fetch "Stickers: fetch recordings"
+                      "Fetch new sticker recordings from the Lisp image" 44)
+
+   (init-dwim-cl--cmd 'sly-stickers-toggle-break-on-stickers "Stickers: toggle break"
+                      "Break into the debugger when a sticker is hit" 43)
+
+   (init-dwim-cl--cmd 'sly-stickers-next-sticker "Next sticker"
+                      "Move to the next sticker" 41 :needs nil)
+
+   (init-dwim-cl--cmd 'sly-stickers-prev-sticker "Previous sticker"
+                      "Move to the previous sticker" 40 :needs nil)
+
+   (init-dwim-cl--cmd 'sly-stickers-clear-defun-stickers "Stickers: clear in defun"
+                      "Remove the stickers of the current top-level form" 48)
+
+   (init-dwim-cl--cmd 'sly-stickers-clear-buffer-stickers "Stickers: clear in buffer"
+                      "Remove every sticker of this buffer" 47)
+
+   (init-dwim-cl--cmd 'sly-list-threads "List threads"
+                      "Show the Lisp threads and let you interrupt or kill them" 46)
+
+   (init-dwim-cl--make
+    "Show features" "Pretty-print `*features*' in the output buffer" 29
+    (lambda () (init-dwim-cl--eval-display "*features*" "(sort (copy-list *features*) #'string<)"))
+    :confidence 'low :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Show memory usage (room)" "Run `(room)' and show its report" 28
+    (lambda () (init-dwim-cl--eval-display "room" "(room)"))
+    :confidence 'low :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "Run garbage collection" "Force a full GC in the Lisp image" 27
+    (lambda ()
+      (init-dwim-cl--eval-display
+       "gc" "(progn #+sbcl (sb-ext:gc :full t) #+ccl (ccl:gc) #+ecl (si:gc t) #-(or sbcl ccl ecl) nil t)")
+      (message "GC requested"))
+    :confidence 'low :available (lambda () (fboundp 'sly-eval-async)))
+
+   (init-dwim-cl--make
+    "List all packages" "Show every package of the Lisp image" 31
+    (lambda ()
+      (init-dwim-cl--eval-display
+       "packages" "(sort (mapcar #'package-name (list-all-packages)) #'string<)"))
+    :confidence 'low :available (lambda () (fboundp 'sly-eval-async)))))
+
+;;;;; REPL control from source buffers
+
+(defun init-dwim-cl--repl-control-actions ()
+  "Actions that keep the REPL in sync with the source buffers."
+  (list
+   (init-dwim-cl--cmd 'sly-mrepl-sync "Sync REPL with buffer"
+                      "Set the REPL package and directory from this buffer" 74
+                      :category "CL REPL"
+                      :predicate (lambda () (not (init-dwim-cl--repl-p))))
+
+   (init-dwim-cl--make
+    "Set Lisp directory to buffer's" "Make this buffer's directory the Lisp default directory" 48
+    (lambda ()
+      (let ((dir (expand-file-name default-directory)))
+        (message "Lisp directory: %s" (sly-eval `(slynk:set-default-directory ,dir)))))
+    :category "CL REPL" :available (lambda () (fboundp 'sly-eval)))
+
+   (init-dwim-cl--make
+    "Set Lisp directory to project root" "Make the project root the Lisp default directory" 49
+    (lambda ()
+      (let ((dir (expand-file-name (init-dwim--project-root))))
+        (message "Lisp directory: %s" (sly-eval `(slynk:set-default-directory ,dir)))))
+    :category "CL REPL" :available (lambda () (fboundp 'sly-eval)))
+
+   (init-dwim-cl--cmd 'sly-cd "Set Lisp directory..."
+                      "Choose the Lisp default directory" 40 :category "CL REPL")
+
+   (init-dwim-cl--make
+    "Show Lisp directory" "Echo *default-pathname-defaults* of the Lisp image" 30
+    (lambda ()
+      (message "%s" (init-dwim-cl--unquote
+                     (cadr (init-dwim-cl--eval-sync "(namestring *default-pathname-defaults*)")))))
+    :category "CL REPL")))
+
+;;;;; SLY REPL buffer
+
+(defun init-dwim-cl--repl-actions ()
+  "Actions available inside the SLY REPL."
+  (list
+   (init-dwim-cl--cmd 'sly-mrepl-clear-repl "Clear REPL"
+                      "Erase the whole REPL buffer" 80 :needs nil :category "CL REPL")
+
+   (init-dwim-cl--cmd 'sly-mrepl-clear-recent-output "Clear recent output"
+                      "Erase the output of the last evaluation" 70 :needs nil
+                      :category "CL REPL")
+
+   (init-dwim-cl--cmd 'sly-mrepl-previous-prompt "Previous prompt"
+                      "Move to the previous REPL prompt" 62 :needs nil :category "CL REPL")
+
+   (init-dwim-cl--cmd 'sly-mrepl-next-prompt "Next prompt"
+                      "Move to the next REPL prompt" 61 :needs nil :category "CL REPL")
+
+   (init-dwim-cl--cmd 'sly-mrepl-shortcut "REPL shortcut"
+                      "Run one of the comma shortcuts (cd, in-package, quickload...)" 66
+                      :category "CL REPL")
+
+   (init-dwim-cl--make
+    "Back to last Lisp buffer" "Return to the most recent Lisp source buffer" 64
+    (lambda () (pop-to-buffer (init-dwim-cl--last-lisp-buffer)))
+    :needs nil :category "CL REPL"
+    :predicate #'init-dwim-cl--last-lisp-buffer)
+
+   (init-dwim-cl--make
+    "Save REPL transcript" "Write the REPL buffer to a file" 50
+    (lambda ()
+      (let ((file (read-file-name "Save transcript to: " default-directory nil nil
+                                  "repl-transcript.txt")))
+        (write-region (point-min) (point-max) file)
+        (message "Saved %s" file)))
+    :needs nil :category "CL REPL")))
+
+;;;;; Debugger, inspector, xref and trace dialog buffers
+
+(defun init-dwim-cl--debugger-actions ()
+  "Actions available inside the SLY debugger."
+  (let ((cat "CL Debugger"))
+    (list
+     (init-dwim-cl--cmd 'sly-db-abort "Abort to previous level"
+                        "Invoke the abort restart of this debugger level" 100
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-quit "Quit to top level"
+                        "Leave every debugger level and return to the REPL" 98
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-continue "Continue"
+                        "Invoke the continue restart" 96 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-invoke-restart-by-name "Invoke restart by name"
+                        "Pick one of the restarts by name" 92 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-restart-frame "Restart frame"
+                        "Restart the frame at point from its beginning" 90
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-eval-in-frame "Eval in frame"
+                        "Evaluate an expression in the lexical context of the frame" 88
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-pprint-eval-in-frame "Eval in frame and pretty-print"
+                        "Evaluate in the frame and pretty-print the value" 84
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-inspect-in-frame "Inspect in frame"
+                        "Evaluate in the frame and inspect the value" 86
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-show-source "Show frame source"
+                        "Jump to the source of the frame at point" 85
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-toggle-details "Toggle frame details"
+                        "Show or hide locals and catch tags of the frame" 70
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-down "Next frame" "Move to the next frame" 64
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-up "Previous frame" "Move to the previous frame" 63
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-step "Step into" "Step into the current frame" 78
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-next "Step over" "Step over the current form" 77
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-out "Step out" "Step out of the current frame" 76
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-return-from-frame "Return from frame"
+                        "Return a value from the frame, skipping the rest of it" 80
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-break-on-return "Break on return"
+                        "Stop in the debugger when the frame returns" 66
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-disassemble "Disassemble frame"
+                        "Show the machine code of the frame" 55
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-db-break-with-default-debugger "Use default debugger"
+                        "Hand this condition over to the implementation's debugger" 40
+                        :needs nil :category cat :confidence 'low)
+     (init-dwim-cl--make
+      "Copy backtrace" "Copy the whole debugger buffer to the kill ring" 62
+      (lambda ()
+        (kill-new (buffer-substring-no-properties (point-min) (point-max)))
+        (message "Backtrace copied"))
+      :needs nil :category cat))))
+
+(defun init-dwim-cl--inspector-actions ()
+  "Actions available inside the SLY inspector."
+  (let ((cat "CL Inspector"))
+    (list
+     (init-dwim-cl--cmd 'sly-inspector-pop "Inspector: back"
+                        "Return to the previously inspected object" 90
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-next "Inspector: forward"
+                        "Go forward in the inspection history" 88
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-reinspect "Inspector: refresh"
+                        "Re-inspect the current object" 80 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-describe "Inspector: describe"
+                        "Run `describe' on the current object" 78 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-eval "Inspector: eval"
+                        "Evaluate an expression with `*' bound to the object" 76
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-show-source "Inspector: show source"
+                        "Jump to the source of the inspected object" 74
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-toggle-verbose "Inspector: toggle verbose"
+                        "Toggle the verbose display of the object" 60
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-history "Inspector: history"
+                        "Show everything inspected so far" 55 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-inspector-quit "Inspector: quit"
+                        "Close the inspector" 70 :needs nil :category cat))))
+
+(defun init-dwim-cl--xref-actions ()
+  "Actions available inside SLY xref buffers."
+  (let ((cat "CL Xref"))
+    (list
+     (init-dwim-cl--cmd 'sly-xref-goto "Xref: go to"
+                        "Visit the xref at point and close the list" 90
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-xref-show "Xref: show"
+                        "Show the xref at point, keeping the list" 85
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-recompile-xref "Xref: recompile"
+                        "Recompile the definition at point" 70 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-recompile-all-xrefs "Xref: recompile all"
+                        "Recompile every definition in the list" 65
+                        :needs nil :category cat)
+     (init-dwim-cl--make "Xref: close" "Close the xref window" 50
+                         #'quit-window :needs nil :category cat))))
+
+(defun init-dwim-cl--trace-dialog-actions ()
+  "Actions available inside the SLY trace dialog."
+  (let ((cat "CL Trace"))
+    (list
+     (init-dwim-cl--cmd 'sly-trace-dialog-toggle-trace "Trace: toggle function"
+                        "Toggle tracing of a function" 90 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-trace-dialog-fetch-traces "Trace: fetch calls"
+                        "Fetch the newly recorded trace entries" 85
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-trace-dialog-clear-fetched-traces "Trace: clear calls"
+                        "Forget the fetched trace entries" 70 :needs nil :category cat)
+     (init-dwim-cl--cmd 'sly-untrace-all "Trace: untrace all"
+                        "Stop tracing every function" 60 :category cat))))
+
+;;;;; Tests
+
+(defun init-dwim-cl--test-actions ()
+  "Actions that run and scaffold tests (FiveAM, Parachute, Rove, Fiasco...)."
+  (let ((cat "CL Test"))
+    (list
+     (init-dwim-cl--make
+      "Run test at point" "Run the test defined at point with the detected framework" 90
+      (lambda ()
+        (let* ((name (or (init-dwim-cl--test-at-point)
+                         (user-error "Point is not inside a test definition")))
+               (framework (or (init-dwim-cl--test-framework) 'fiveam)))
+          (init-dwim-cl--run-test-form
+           (init-dwim-cl--test-form framework (init-dwim-cl--qualify name)))))
+      :category cat
+      :predicate #'init-dwim-cl--test-at-point)
+
+     (init-dwim-cl--make
+      "Run all tests in buffer" "Run every test defined in this buffer" 80
+      (lambda ()
+        (let* ((framework (or (init-dwim-cl--test-framework) 'fiveam))
+               (forms (mapcar (lambda (name)
+                                (init-dwim-cl--test-form framework (init-dwim-cl--qualify name)))
+                              (init-dwim-cl--buffer-tests))))
+          (init-dwim-cl--run-test-form (format "(list %s)" (string-join forms " ")))))
+      :category cat
+      :predicate #'init-dwim-cl--buffer-tests)
+
+     (init-dwim-cl--make
+      "Run current suite" "Run the FiveAM suite selected by the governing in-suite form" 78
+      (lambda ()
+        (init-dwim-cl--run-test-form
+         (format "(fiveam:run! '%s)" (init-dwim-cl--qualify (init-dwim-cl--current-suite)))))
+      :category cat
+      :predicate (lambda () (and (eq (init-dwim-cl--test-framework) 'fiveam)
+                                 (init-dwim-cl--current-suite))))
+
+     (init-dwim-cl--make
+      "Run FiveAM suite..." "Choose one of the suites defined in this buffer and run it" 70
+      (lambda ()
+        (let ((suite (completing-read "Suite: " (init-dwim-cl--buffer-suites) nil nil)))
+          (init-dwim-cl--run-test-form
+           (format "(fiveam:run! '%s)" (init-dwim-cl--qualify suite)))))
+      :category cat
+      :predicate #'init-dwim-cl--buffer-suites)
+
+     (init-dwim-cl--make
+      "Re-run last test" "Repeat the last test form sent from init-dwim" 76
+      (lambda () (init-dwim-cl--repl-eval init-dwim-cl--last-test))
+      :category cat
+      :predicate (lambda () init-dwim-cl--last-test))
+
+     (init-dwim-cl--make
+      "Insert test skeleton" "Insert a test for the definition at point, in the detected framework" 47
+      (lambda ()
+        (let* ((framework (or (init-dwim-cl--test-framework) 'fiveam))
+               (default (format "%s-test" (or (init-dwim-cl--defun-name) "thing")))
+               (name (read-string "Test name: " default)))
+          (save-excursion
+            (end-of-defun)
+            (insert "\n" (init-dwim-cl--test-skeleton framework name)))
+          (message "Inserted %s test skeleton" framework)))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Jump to test or implementation" "Visit the test file of this source file, or vice versa" 55
+      (lambda () (init-dwim-cl--open-first (init-dwim-cl--counterpart-files) "Counterpart file"))
+      :needs 'file :category cat))))
+
+;;;;; Editing, refactoring and structure
+
+(defun init-dwim-cl--edit-actions ()
+  "Lisp-aware editing and refactoring actions."
+  (let ((cat "CL Edit"))
+    (list
+     (init-dwim-cl--cmd 'sly-export-symbol-at-point "Export symbol"
+                        "Add the symbol at point to the :export list of its package" 54
+                        :category cat)
+     (init-dwim-cl--cmd 'sly-unexport-symbol-at-point "Unexport symbol"
+                        "Remove the symbol at point from the :export list" 50
+                        :category cat)
+     (init-dwim-cl--cmd 'sly-import-symbol-at-point "Import symbol"
+                        "Add the symbol at point to the :import-from clause" 52
+                        :category cat)
+     (init-dwim-cl--cmd 'sly-export-class "Export class"
+                        "Export a class with its slot accessors" 40 :category cat)
+     (init-dwim-cl--cmd 'sly-export-structure "Export structure"
+                        "Export a structure with its accessors" 40 :category cat)
+     (init-dwim-cl--cmd 'sly-update-indentation "Update indentation from Lisp"
+                        "Teach Emacs the indentation of macros loaded in the image" 30
+                        :category cat)
+
+     (init-dwim-cl--make
+      "Rename symbol in buffer" "Rename every occurrence of the symbol at point (case-insensitive)" 50
+      #'init-dwim-cl--rename-symbol
+      :needs 'symbol :category cat)
+
+     (init-dwim-cl--make
+      "Reindent defun" "Reindent the top-level form at point" 56
+      (lambda ()
+        (let ((b (init-dwim-cl--bounds 'defun)))
+          (indent-region (car b) (cdr b))))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Reindent buffer" "Reindent the whole buffer with Lisp indentation rules" 55
+      (lambda () (indent-region (point-min) (point-max)))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Reindent region" "Reindent the active region" 57
+      (lambda () (indent-region (region-beginning) (region-end)))
+      :needs 'region :category cat)
+
+     (init-dwim-cl--make
+      "Toggle #+(or) on defun" "Comment out or restore the top-level form with a reader conditional" 54
+      (lambda () (init-dwim-cl--toggle-reader-skip 'defun))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Toggle #+(or) on sexp" "Comment out or restore the sexp at point with a reader conditional" 53
+      (lambda () (init-dwim-cl--toggle-reader-skip 'sexp))
+      :needs nil :category cat
+      :predicate (lambda () (init-dwim-cl--bounds 'sexp)))
+
+     (init-dwim-cl--make
+      "Wrap form in..." "Wrap the region or sexp in progn, let, when, handler-case, time..." 52
+      (lambda ()
+        (init-dwim-cl--wrap-form
+         (completing-read "Wrap in: " (mapcar #'car init-dwim-cl--wrappers) nil t)))
+      :needs nil :category cat
+      :predicate (lambda () (or (use-region-p) (init-dwim-cl--bounds 'sexp))))
+
+     (init-dwim-cl--make
+      "Insert debug print" "Insert a (format t ...) printing the symbol at point" 44
+      (lambda ()
+        (let ((sym (init-dwim--symbol-string)))
+          (save-excursion
+            (end-of-line)
+            (insert "\n" (concat "(format t \"~&DEBUG " sym " = ~S~%\" " sym ")")))
+          (forward-line 1)
+          (indent-according-to-mode)))
+      :needs 'symbol :category cat)
+
+     (init-dwim-cl--make
+      "Insert (break)" "Insert a break call to drop into the debugger here" 43
+      (lambda ()
+        (let ((sym (init-dwim--symbol-string)))
+          (insert (if sym
+                      (concat "(break \"" sym " = ~S\" " sym ")")
+                    "(break)"))))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Remove debug prints" "Delete every line inserted by \"Insert debug print\"" 38
+      (lambda ()
+        (save-excursion
+          (goto-char (point-min))
+          (flush-lines "^[ \t]*(format t \"~&DEBUG ")))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Copy defun name" "Copy the name of the definition at point" 34
+      (lambda ()
+        (let ((name (or (init-dwim-cl--defun-name) (user-error "No definition at point"))))
+          (kill-new name)
+          (message "Copied: %s" name)))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Copy form as Markdown" "Copy the region or defun fenced as a ```lisp block" 33
+      (lambda ()
+        (cl-destructuring-bind (str _beg _end)
+            (init-dwim-cl--form (if (use-region-p) 'region 'defun))
+          (kill-new (concat "```lisp\n" str "\n```"))
+          (message "Copied as Markdown")))
+      :needs nil :category cat))))
+
+(defun init-dwim-cl--structural-actions ()
+  "Structural editing actions (built-in, with Paredit/Smartparens when present)."
+  (let ((cat "CL Edit"))
+    (list
+     (init-dwim-cl--make "Mark defun" "Select the top-level form at point" 40
+                         #'mark-defun :needs nil :category cat)
+     (init-dwim-cl--make "Mark sexp" "Select the sexp at point" 39
+                         #'mark-sexp :needs nil :category cat)
+     (init-dwim-cl--make "Kill sexp" "Kill the sexp after point" 38
+                         #'kill-sexp :needs nil :category cat)
+     (init-dwim-cl--make "Transpose sexps" "Swap the sexps around point" 37
+                         #'transpose-sexps :needs nil :category cat)
+     (init-dwim-cl--make
+      "Splice sexp" "Remove the parentheses around the sexp containing point" 44
+      (lambda ()
+        (save-excursion
+          (backward-up-list)
+          (delete-pair)))
+      :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-raise-sexp sp-raise-sexp raise-sexp) "Raise sexp"
+                        "Replace the enclosing form with the sexp at point" 45
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-forward-slurp-sexp sp-forward-slurp-sexp) "Slurp forward"
+                        "Pull the next sexp into the current list" 46
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-forward-barf-sexp sp-forward-barf-sexp) "Barf forward"
+                        "Push the last sexp out of the current list" 45
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-backward-slurp-sexp sp-backward-slurp-sexp) "Slurp backward"
+                        "Pull the previous sexp into the current list" 44
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-backward-barf-sexp sp-backward-barf-sexp) "Barf backward"
+                        "Push the first sexp out of the current list" 43
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-split-sexp sp-split-sexp) "Split sexp"
+                        "Split the list at point into two" 42
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-join-sexps sp-join-sexp) "Join sexps"
+                        "Join the two adjacent lists" 41
+                        :needs nil :category cat)
+     (init-dwim-cl--cmd '(paredit-wrap-round sp-wrap-round) "Wrap in parens"
+                        "Wrap the sexp at point in a new list" 47
+                        :needs nil :category cat))))
+
+;;;;; Templates and scaffolding
+
+(defun init-dwim-cl--template-actions ()
+  "Actions that insert Lisp boilerplate."
+  (let ((cat "CL Edit"))
+    (list
+     (init-dwim-cl--make
+      "Insert in-package" "Insert an in-package form, completing from the Lisp image" 68
+      (lambda ()
+        (let* ((names (and (init-dwim-cl--connected-p)
+                           (ignore-errors
+                             (init-dwim-cl--eval-list
+                              "(sort (mapcar #'package-name (list-all-packages)) #'string<)"))))
+               (default (or (init-dwim-cl--buffer-defpackage)
+                            (file-name-base (or (buffer-file-name) "user"))))
+               (name (completing-read "in-package: " names nil nil nil nil default)))
+          (unless (bolp) (insert "\n"))
+          (insert (format "(in-package #:%s)\n" (downcase name)))))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Insert defpackage" "Insert a defpackage and in-package skeleton" 62
+      (lambda ()
+        (let ((name (read-string "Package name: "
+                                 (file-name-base (or (buffer-file-name) "my-package")))))
+          (init-dwim-cl--insert-template (init-dwim-cl--defpackage-template name))))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Insert Lisp template" "Insert a definition or control-structure skeleton" 66
+      (lambda ()
+        (let ((name (completing-read "Template: "
+                                     (mapcar #'car init-dwim-cl-templates) nil t)))
+          (init-dwim-cl--insert-template (cdr (assoc name init-dwim-cl-templates)))))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Insert declaim optimize" "Insert an optimize declaim from a preset" 45
+      (lambda ()
+        (let ((name (completing-read "Optimize preset: "
+                                     (mapcar #'car init-dwim-cl-optimize-presets) nil t)))
+          (insert (cdr (assoc name init-dwim-cl-optimize-presets)) "\n")))
+      :needs nil :category cat)
+
+     (init-dwim-cl--make
+      "Insert defsystem skeleton" "Insert an asdf:defsystem form in this .asd file" 60
+      (lambda ()
+        (let ((name (read-string "System name: "
+                                 (file-name-base (buffer-file-name)))))
+          (init-dwim-cl--insert-template (init-dwim-cl--defsystem-template name))))
+      :needs nil :category cat
+      :predicate #'init-dwim-cl--asd-buffer-p)
+
+     (init-dwim-cl--make
+      "Insert test system skeleton" "Insert a NAME/tests defsystem for FiveAM, Rove or Parachute" 55
+      (lambda ()
+        (let* ((name (read-string "Main system name: "
+                                  (file-name-base (buffer-file-name))))
+               (framework (completing-read
+                           "Test framework: "
+                           (mapcar #'car init-dwim-cl--tests-system-templates) nil t))
+               (text (replace-regexp-in-string
+                      "@NAME@" name
+                      (cdr (assoc framework init-dwim-cl--tests-system-templates))
+                      t t)))
+          (init-dwim-cl--insert-template text)))
+      :needs nil :category cat
+      :predicate #'init-dwim-cl--asd-buffer-p)
+
+     (init-dwim-cl--make
+      "New Lisp file" "Create a Lisp file next to this one, with an in-package header" 35
+      (lambda ()
+        (let* ((name (read-file-name "New Lisp file: " default-directory))
+               (file (if (string-match-p "\\.[[:alpha:]]+\\'" name) name (concat name ".lisp")))
+               (pkg (init-dwim-cl--buffer-package)))
+          (find-file file)
+          (when (and pkg (= (buffer-size) 0))
+            (insert (format "(in-package #:%s)\n\n" (downcase pkg))))))
+      :needs nil :category cat))))
+
+;;;;; ASDF and Quicklisp inside the running image
+
+(defun init-dwim-cl--system-actions ()
+  "Actions that operate on ASDF systems and Quicklisp in the running image."
+  (let ((cat "CL Project"))
+    (list
+     (init-dwim-cl--make
+      "Load system" "Load an ASDF system of this project into the Lisp image" 83
+      (lambda () (init-dwim-cl--asdf-repl "(asdf:load-system %s)"))
+      :category cat :predicate (lambda () (init-dwim-cl--project-systems)))
+
+     (init-dwim-cl--make
+      "Force reload system" "Recompile and reload an ASDF system from scratch" 70
+      (lambda () (init-dwim-cl--asdf-repl "(asdf:load-system %s :force t)"))
+      :category cat :predicate (lambda () (init-dwim-cl--project-systems)))
+
+     (init-dwim-cl--make
+      "Quickload system" "Load a system with Quicklisp, fetching dependencies" 72
+      (lambda ()
+        (let ((system (init-dwim-cl--read-any-system "Quickload: ")))
+          (init-dwim-cl--ensure-quicklisp)
+          (init-dwim-cl--repl-eval
+           (format "(ql:quickload %s)" (init-dwim-cl--lisp-string system)))))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Test system" "Run asdf:test-system in the Lisp image" 78
+      (lambda () (init-dwim-cl--asdf-repl "(asdf:test-system %s)"))
+      :category cat :predicate (lambda () (init-dwim-cl--project-systems)))
+
+     (init-dwim-cl--make
+      "Register project with ASDF" "Push the project's ASDF root onto asdf:*central-registry*" 60
+      (lambda ()
+        (init-dwim-cl--ensure-asdf)
+        (let ((dir (file-name-as-directory (expand-file-name (init-dwim-cl--system-dir)))))
+          (init-dwim-cl--eval-sync
+           (format "(pushnew (pathname %s) asdf:*central-registry* :test #'equal)"
+                   (init-dwim-cl--lisp-string dir)))
+          (message "Registered %s" dir)))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Register project tree with ASDF" "Search the whole project for systems (source registry :tree)" 59
+      (lambda ()
+        (init-dwim-cl--ensure-asdf)
+        (let ((dir (file-name-as-directory (expand-file-name (init-dwim--project-root)))))
+          (init-dwim-cl--eval-sync
+           (format "(asdf:initialize-source-registry (list :source-registry (list :tree (pathname %s)) :inherit-configuration))"
+                   (init-dwim-cl--lisp-string dir)))
+          (message "Registered tree %s" dir)))
+      :category cat)
+
+     (init-dwim-cl--make
+      "List loaded systems" "Show the ASDF systems loaded in the image" 40
+      (lambda ()
+        (init-dwim-cl--ensure-asdf)
+        (init-dwim-cl--eval-display "Loaded systems" "(sort (copy-list (asdf:already-loaded-systems)) #'string<)"))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Describe system" "Run `describe' on an ASDF system object" 38
+      (lambda ()
+        (let ((system (init-dwim-cl--read-any-system "Describe system: ")))
+          (init-dwim-cl--ensure-asdf)
+          (init-dwim-cl--eval-display
+           (format "System %s" system)
+           (format "(describe (asdf:find-system %s))" (init-dwim-cl--lisp-string system)))))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Show system dependencies" "List what a system depends on" 37
+      (lambda ()
+        (let ((system (init-dwim-cl--read-any-system "Dependencies of: ")))
+          (init-dwim-cl--ensure-asdf)
+          (init-dwim-cl--eval-display
+           (format "Dependencies of %s" system)
+           (format "(let ((s (asdf:find-system %s))) (list :depends-on (asdf:system-depends-on s) :defsystem-depends-on (asdf:system-defsystem-depends-on s) :weakly-depends-on (asdf:system-weakly-depends-on s)))"
+                   (init-dwim-cl--lisp-string system)))))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Clear ASDF source registry" "Forget the cached system locations so new .asd files are seen" 25
+      (lambda ()
+        (init-dwim-cl--ensure-asdf)
+        (init-dwim-cl--eval-sync "(asdf:clear-source-registry)")
+        (message "ASDF source registry cleared"))
+      :category cat :confidence 'low)
+
+     (init-dwim-cl--make
+      "Quicklisp apropos" "Search Quicklisp for systems matching a term" 44
+      (lambda ()
+        (let ((term (read-string "Search Quicklisp for: " (init-dwim--symbol-string))))
+          (init-dwim-cl--ensure-quicklisp)
+          (init-dwim-cl--eval-display
+           (format "Quicklisp: %s" term)
+           (format "(ql:system-apropos %s)" (init-dwim-cl--lisp-string term)))))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Quicklisp: who depends on" "List the Quicklisp systems depending on a system" 30
+      (lambda ()
+        (let ((system (init-dwim-cl--read-any-system "Who depends on: ")))
+          (init-dwim-cl--ensure-quicklisp)
+          (init-dwim-cl--eval-display
+           (format "Dependents of %s" system)
+           (format "(ql:who-depends-on %s)" (init-dwim-cl--lisp-string system)))))
+      :category cat :confidence 'medium)
+
+     (init-dwim-cl--make
+      "Quicklisp: rescan local-projects" "Make Quicklisp notice new systems in local-projects" 33
+      (lambda ()
+        (init-dwim-cl--ensure-quicklisp)
+        (init-dwim-cl--eval-display "Rescan" "(ql:register-local-projects)")
+        (message "Quicklisp local-projects rescanned"))
+      :category cat)
+
+     (init-dwim-cl--make
+      "Quicklisp: update dist" "Update the Quicklisp distribution to the latest release" 20
+      (lambda ()
+        (init-dwim-cl--ensure-quicklisp)
+        (init-dwim-cl--repl-eval "(ql:update-dist \"quicklisp\")"))
+      :category cat :confidence 'low)
+
+     (init-dwim-cl--make
+      "Quicklisp: update client" "Update the Quicklisp client itself" 19
+      (lambda ()
+        (init-dwim-cl--ensure-quicklisp)
+        (init-dwim-cl--repl-eval "(ql:update-client)"))
+      :category cat :confidence 'low)
+
+     ;; sly-asdf contrib (https://github.com/mmgeorge/sly-asdf)
+     (init-dwim-cl--cmd 'sly-open-system "Open system file"
+                        "Visit a file of an ASDF system (sly-asdf)" 52 :category cat)
+     (init-dwim-cl--cmd 'sly-browse-system "Browse system"
+                        "Browse the source directory of a system (sly-asdf)" 45 :category cat)
+     (init-dwim-cl--cmd 'sly-save-system "Save system buffers"
+                        "Save every modified buffer of a system (sly-asdf)" 40 :category cat)
+     (init-dwim-cl--cmd 'sly-delete-system-fasls "Delete system FASLs"
+                        "Remove compiled files of a system (sly-asdf)" 38 :category cat)
+     (init-dwim-cl--cmd 'sly-rgrep-system "Grep in system"
+                        "Search the source files of a system (sly-asdf)" 46 :category cat)
+     (init-dwim-cl--cmd 'sly-isearch-system "Isearch in system"
+                        "Incremental search across a system (sly-asdf)" 36 :category cat)
+     (init-dwim-cl--cmd 'sly-query-replace-system "Query-replace in system"
+                        "Replace across the source files of a system (sly-asdf)" 35
+                        :category cat))))
+
+;;;;; Project tooling outside the running image
+
+(defun init-dwim-cl--project-actions ()
+  "Actions that run in fresh images or open Lisp project/config files."
+  (let ((cat "CL Project"))
+    (list
+     (init-dwim-cl--make
+      "Test system (fresh image)" "Run asdf:test-system in a clean batch Lisp, like CI would" 76
+      (lambda ()
+        (let* ((system (init-dwim-cl--read-system "Test system: "))
+               (loads (cons system (init-dwim-cl--test-systems-for system)))
+               (quicklisp (init-dwim-cl--quicklisp-p)))
+          (init-dwim-cl--run-batch
+           (append (when quicklisp
+                     (list (format "(ql:quickload '(%s) :silent t)"
+                                   (mapconcat #'init-dwim-cl--lisp-string
+                                              (delete-dups loads) " "))))
+                   (list (format "(asdf:test-system %s)" (init-dwim-cl--lisp-string system))))
+           "test-system" :quicklisp quicklisp)))
+      :needs 'project :category cat
+      :predicate #'init-dwim-cl--lisp-program)
+
+     (init-dwim-cl--make
+      "Load system (fresh image)" "Load a system in a clean batch Lisp to catch missing dependencies" 60
+      (lambda ()
+        (let ((system (init-dwim-cl--read-system "Load system: "))
+              (quicklisp (init-dwim-cl--quicklisp-p)))
+          (init-dwim-cl--run-batch
+           (list (if quicklisp
+                     (format "(ql:quickload %s)" (init-dwim-cl--lisp-string system))
+                   (format "(asdf:load-system %s)" (init-dwim-cl--lisp-string system))))
+           "load-system" :quicklisp quicklisp)))
+      :needs 'project :category cat
+      :predicate #'init-dwim-cl--lisp-program)
+
+     (init-dwim-cl--make
+      "Force-compile system (fresh image)" "Recompile everything from scratch and show all warnings" 58
+      (lambda ()
+        (let ((system (init-dwim-cl--read-system "Compile system: "))
+              (quicklisp (init-dwim-cl--quicklisp-p)))
+          (init-dwim-cl--run-batch
+           (list (format "(asdf:operate 'asdf:compile-op %s :force t)"
+                         (init-dwim-cl--lisp-string system)))
+           "compile-system" :quicklisp quicklisp)))
+      :needs 'project :category cat
+      :predicate #'init-dwim-cl--lisp-program)
+
+     (init-dwim-cl--make
+      "Build system (asdf:make)" "Run asdf:make, e.g. to produce an executable via program-op" 54
+      (lambda ()
+        (let ((system (init-dwim-cl--read-system "Build system: "))
+              (quicklisp (init-dwim-cl--quicklisp-p)))
+          (init-dwim-cl--run-batch
+           (list (format "(asdf:make %s)" (init-dwim-cl--lisp-string system)))
+           "build" :quicklisp quicklisp)))
+      :needs 'project :category cat
+      :predicate #'init-dwim-cl--lisp-program)
+
+     (init-dwim-cl--make
+      "Run file (fresh image)" "Load this file in a clean batch Lisp and show the output" 52
+      (lambda ()
+        (when (buffer-modified-p) (save-buffer))
+        (init-dwim-cl--run-batch
+         (list (format "(load %s)" (init-dwim-cl--lisp-string (buffer-file-name))))
+         "run-file" :quicklisp (init-dwim-cl--quicklisp-p)))
+      :needs 'file :category cat
+      :predicate #'init-dwim-cl--lisp-program)
+
+     (init-dwim-cl--make
+      "Open system definition" "Visit the .asd file of this project" 50
+      (lambda () (init-dwim-cl--open-first (init-dwim-cl--asd-files) ".asd file"))
+      :needs 'project :category cat)
+
+     (init-dwim-cl--make
+      "Open package.lisp" "Visit the package definition file of this project" 45
+      (lambda () (init-dwim-cl--open-first (init-dwim-cl--project-files "\\`package\\.lisp\\'") "package.lisp"))
+      :needs nil :category cat
+      :predicate (lambda () (init-dwim-cl--project-systems)))
+
+     (init-dwim-cl--make
+      "Open ~/.sbclrc" "Edit the SBCL init file" 22
+      (lambda () (find-file (expand-file-name "~/.sbclrc")))
+      :needs nil :category cat :confidence 'low
+      :predicate (lambda () (file-exists-p (expand-file-name "~/.sbclrc"))))
+
+     (init-dwim-cl--make
+      "Open Quicklisp local-projects" "Browse ~/quicklisp/local-projects" 23
+      (lambda () (dired (expand-file-name "~/quicklisp/local-projects/")))
+      :needs nil :category cat :confidence 'low
+      :predicate (lambda () (file-directory-p (expand-file-name "~/quicklisp/local-projects/"))))
+
+     (init-dwim-cl--make
+      "Open ASDF source registry config" "Browse ~/.config/common-lisp/source-registry.conf.d" 21
+      (lambda ()
+        (dired (expand-file-name "~/.config/common-lisp/")))
+      :needs nil :category cat :confidence 'low
+      :predicate (lambda () (file-directory-p (expand-file-name "~/.config/common-lisp/")))))))
+
+;;;; 4. The provider
 
 (defun init-dwim-common-lisp-provider ()
-  "Return actions for Common Lisp buffers via SLY."
-  (when (init-dwim--common-lisp-mode-p)
-    (list
-     (init-dwim-make-action
-      :title "Start SLY"
-      :description "Start an inferior Common Lisp and connect SLY"
-      :category "CommonLisp"
-      :priority 100
-      :predicate (lambda () (fboundp 'sly))
-      :action (lambda () (sly)))
-
-     (init-dwim-make-action
-      :title "Eval defun"
-      :description "Compile and load the top-level form at point"
-      :category "CommonLisp"
-      :priority 92
-      :predicate (lambda () (fboundp 'sly-eval-defun))
-      :action (lambda () (sly-eval-defun)))
-
-     (init-dwim-make-action
-      :title "Eval last expression"
-      :description "Evaluate the expression before point"
-      :category "CommonLisp"
-      :priority 90
-      :predicate (lambda () (fboundp 'sly-eval-last-expression))
-      :action (lambda () (sly-eval-last-expression)))
-
-     (init-dwim-make-action
-      :title "Compile defun"
-      :description "Compile the top-level form at point"
-      :category "CommonLisp"
-      :priority 88
-      :predicate (lambda () (fboundp 'sly-compile-defun))
-      :action (lambda () (sly-compile-defun)))
-
-     (init-dwim-make-action
-      :title "Load file"
-      :description "Load the current file into the Lisp image"
-      :category "CommonLisp"
-      :priority 82
-      :predicate (lambda () (fboundp 'sly-load-file))
-      :action (lambda ()
-                (when-let ((f (buffer-file-name)))
-                  (sly-load-file f))))
-
-     (init-dwim-make-action
-      :title "Describe symbol"
-      :description "Show documentation for the symbol at point"
-      :category "CommonLisp"
-      :priority 78
-      :predicate (lambda () (fboundp 'sly-describe-symbol))
-      :action (lambda () (sly-describe-symbol)))
-
-     (init-dwim-make-action
-      :title "Inspect value"
-      :description "Open the SLY inspector on the expression at point"
-      :category "CommonLisp"
-      :priority 75
-      :predicate (lambda () (fboundp 'sly-inspect))
-      :action (lambda () (call-interactively #'sly-inspect)))
-
-     (init-dwim-make-action
-      :title "Macroexpand-1"
-      :description "Expand the macro form at point once"
-      :category "CommonLisp"
-      :priority 70
-      :predicate (lambda () (fboundp 'sly-macroexpand-1))
-      :action (lambda () (sly-macroexpand-1)))
-
-     (init-dwim-make-action
-      :title "Eval region"
-      :description "Evaluate the active region in the SLY REPL"
-      :category "CommonLisp"
-      :priority 87
-      :predicate (lambda ()
-                   (and (fboundp 'sly-eval-region)
-                        (use-region-p)))
-      :action (lambda ()
-                (sly-eval-region (region-beginning) (region-end))))
-
-     (init-dwim-make-action
-      :title "Argslist at point"
-      :description "Show the argument list for the function at point"
-      :category "CommonLisp"
-      :priority 76
-      :predicate (lambda () (fboundp 'sly-show-arglist))
-      :action (lambda () (sly-show-arglist)))
-
-     (init-dwim-make-action
-      :title "Quickload system"
-      :description "Load a Quicklisp system by name"
-      :category "CommonLisp"
-      :priority 65
-      :predicate (lambda () (fboundp 'sly-eval-async))
-      :action (lambda ()
-                (let ((sys (read-string "System to quickload: ")))
-                  (sly-eval-async
-                      `(ql:quickload ,(intern sys))
-                    (lambda (_) (message "Loaded: %s" sys))))))
-
-     (init-dwim-make-action
-      :title "Trace function"
-      :description "Toggle tracing for the function at point"
-      :category "CommonLisp"
-      :priority 62
-      :predicate (lambda () (fboundp 'sly-toggle-trace-fdefinition))
-      :action (lambda () (call-interactively #'sly-toggle-trace-fdefinition)))
-     
-     (init-dwim-make-action
-      :title "Quit SLY"
-      :description "Disconnect SLY and quit the Lisp image"
-      :category "CommonLisp"
-      :priority 40
-      :predicate (lambda () (fboundp 'sly-quit-lisp))
-      :action (lambda () (sly-quit-lisp))))))
+  "Return actions for Common Lisp buffers via SLY, ASDF and Quicklisp.
+Which groups of actions are offered depends on the kind of buffer: Lisp
+source, SLY REPL, SLY debugger, inspector, xref list or trace dialog."
+  (when (init-dwim-cl--any-context-p)
+    (append
+     (init-dwim-cl--lifecycle-actions)
+     (when (init-dwim-cl--lisp-p)
+       (append (init-dwim-cl--eval-actions)
+               (init-dwim-cl--compile-actions)
+               (init-dwim-cl--navigation-actions)
+               (init-dwim-cl--test-actions)
+               (init-dwim-cl--edit-actions)
+               (init-dwim-cl--structural-actions)
+               (init-dwim-cl--template-actions)
+               (init-dwim-cl--project-actions)))
+     (when (or (init-dwim-cl--lisp-p) (init-dwim-cl--repl-p))
+       (append (init-dwim-cl--doc-actions)
+               (init-dwim-cl--inspect-actions)
+               (init-dwim-cl--runtime-actions)
+               (init-dwim-cl--repl-control-actions)
+               (init-dwim-cl--system-actions)))
+     (when (init-dwim-cl--repl-p) (init-dwim-cl--repl-actions))
+     (when (init-dwim-cl--debugger-p) (init-dwim-cl--debugger-actions))
+     (when (init-dwim-cl--inspector-p) (init-dwim-cl--inspector-actions))
+     (when (init-dwim-cl--xref-p) (init-dwim-cl--xref-actions))
+     (when (init-dwim-cl--trace-p) (init-dwim-cl--trace-dialog-actions)))))
 
 ;;; ── Rust ─────────────────────────────────────────────────────────────────
 
