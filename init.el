@@ -251,7 +251,9 @@
 
 ;; Language/provider integrations that init-dwim can discover when relevant.
 (use-package cider :defer t)
-(use-package sly :defer t)
+(use-package sly :defer t
+  :config
+  (setq inferior-lisp-program "sbcl"))
 (use-package pytest :defer t)
 (use-package jest-test-mode :defer t)
 (use-package go-mode :defer t)
@@ -12833,8 +12835,8 @@ is retained for compatibility but returns nil."
       :action (lambda ()
                 (let ((sys (read-string "System to quickload: ")))
                   (sly-eval-async
-                   `(ql:quickload ,(intern sys))
-                   (lambda (_) (message "Loaded: %s" sys))))))
+                      `(ql:quickload ,(intern sys))
+                    (lambda (_) (message "Loaded: %s" sys))))))
 
      (init-dwim-make-action
       :title "Trace function"
