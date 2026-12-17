@@ -2073,21 +2073,140 @@ The result is one of `merge', `rebase', `cherry-pick' or `revert'."
     (when (fboundp 'smerge-mode)
       (smerge-mode 1))))
 
-(defvar init-dwim--project-command-history (make-hash-table :test 'equal)
+
+;;;; Persistent project command history
+
+(defvar init-dwim--project-command-history
+  (make-hash-table :test 'equal)
   "Commands run through `compile', keyed by project root, newest first.")
 
+(defvar init-dwim--project-command-registry-file
+  (expand-file-name
+   "project-command-registry.sexp"
+   (file-name-directory
+    (or load-file-name user-init-file)))
+  "Global file containing persistent project command history.")
+
+(defvar init-dwim--project-command-history-load-error nil
+  "Non-nil when the project command registry could not be loaded.")
+
+(defun init-dwim--project-command-root (&optional root)
+  "Return ROOT, or the current project root, in normalized form."
+  (when-let ((directory (or root
+                            (init-dwim--local-project-root))))
+    (directory-file-name (expand-file-name directory))))
+
+(defun init-dwim--load-project-command-history ()
+  "Load project command history from the global registry."
+  (let ((file init-dwim--project-command-registry-file))
+    (when (file-exists-p file)
+      (condition-case err
+          (let ((read-eval nil)
+                (read-circle nil)
+                registry)
+            (with-temp-buffer
+              (insert-file-contents file)
+              (setq registry (read (current-buffer)))
+              (skip-chars-forward " \t\r\n")
+              (unless (eobp)
+                (error "Unexpected data after registry expression")))
+
+            ;; Validate the complete structure before changing the hash.
+            (unless
+                (and
+                 (listp registry)
+                 (cl-every
+                  (lambda (entry)
+                    (and
+                     (consp entry)
+                     (stringp (car entry))
+                     (listp (cdr entry))
+                     (cl-every #'stringp (cdr entry))))
+                  registry))
+              (error "Invalid project command registry structure"))
+
+            (clrhash init-dwim--project-command-history)
+            (dolist (entry registry)
+              (puthash
+               (init-dwim--project-command-root (car entry))
+               (seq-take (cdr entry) 20)
+               init-dwim--project-command-history)))
+
+        (error
+         (setq init-dwim--project-command-history-load-error t)
+         (display-warning
+          'init-dwim
+          (format "Could not load project command registry: %s"
+                  (error-message-string err))
+          :warning))))))
+
+(defun init-dwim--save-project-command-history ()
+  "Persist project command history to the global registry.
+
+Write through a temporary file and rename it into place so that
+an interrupted write does not leave a partially written registry."
+  (unless init-dwim--project-command-history-load-error
+    (let ((file init-dwim--project-command-registry-file)
+          registry
+          temporary-file)
+      (maphash
+       (lambda (root commands)
+         (when commands
+           (push (cons root (seq-take commands 20)) registry)))
+       init-dwim--project-command-history)
+
+      (setq registry
+            (sort registry
+                  (lambda (a b)
+                    (string< (car a) (car b)))))
+
+      (make-directory
+       (file-name-directory file) t)
+
+      (unwind-protect
+          (progn
+            (setq temporary-file
+                  (make-temp-file
+                   (expand-file-name
+                    ".project-command-registry-"
+                    (file-name-directory file))))
+
+            (with-temp-file temporary-file
+              (let ((print-length nil)
+                    (print-level nil))
+                (insert ";; Persistent project command registry.\n")
+                (insert ";; Generated automatically by dwimacs.\n\n")
+                (prin1 registry (current-buffer))
+                (insert "\n")))
+
+            (rename-file temporary-file file t)
+            (setq temporary-file nil))
+
+        (when (and temporary-file
+                   (file-exists-p temporary-file))
+          (delete-file temporary-file))))))
+
 (defun init-dwim--record-project-command (&optional _process)
-  "Remember the command of the compilation that is starting, per project."
+  "Remember and persist the command of the compilation that is starting."
   (when-let* ((command (car-safe compilation-arguments))
               ((stringp command))
-              (root (ignore-errors (init-dwim--local-project-root))))
-    (puthash root
-             (seq-take (cons command
-                             (delete command (gethash root init-dwim--project-command-history)))
-                       20)
-             init-dwim--project-command-history)))
+              (root (init-dwim--project-command-root)))
+    (puthash
+     root
+     (seq-take
+      (cons command
+            (delete command
+                    (gethash root init-dwim--project-command-history)))
+      20)
+     init-dwim--project-command-history)
 
-(add-hook 'compilation-start-hook #'init-dwim--record-project-command)
+    (init-dwim--save-project-command-history)))
+
+;; Restore history before any project command is recorded.
+(init-dwim--load-project-command-history)
+
+(add-hook 'compilation-start-hook
+          #'init-dwim--record-project-command)
 
 (defvar init-dwim--closed-files nil
   "List of (FILE . POINT) for recently killed file buffers, newest first.")
@@ -5944,19 +6063,20 @@ fractional part."
 
 (defun init-dwim-project-command-history-provider ()
   "Actions that re-run commands previously run in the current project."
-  (when-let* ((root (init-dwim--local-project-root))
+  (when-let* ((root (init-dwim--project-command-root))
               (commands (gethash root init-dwim--project-command-history)))
     (let ((last (car commands))
           (actions nil))
       (push
        (init-dwim-make-action
-        :title (format "Re-run `%s'" (truncate-string-to-width last 48 nil nil "…"))
+        :title (format "Re-run `%s'"
+                       (truncate-string-to-width last 48 nil nil "…"))
         :description "Run the most recent command of this project again"
         :category "Project"
         :priority 93
-        :action (lambda () (init-dwim--run-in-project last)))
+        :action (lambda ()
+                  (init-dwim--run-in-project last)))
        actions)
-
       (when (cdr commands)
         (push
          (init-dwim-make-action
@@ -5968,14 +6088,15 @@ fractional part."
                     (init-dwim--run-in-project
                      (completing-read "Re-run: " commands nil nil))))
          actions))
-
       (push
        (init-dwim-make-action
         :title "Copy last project command"
         :description "Copy the most recent project command to the kill ring"
         :category "Project"
         :priority 48
-        :action (lambda () (kill-new last) (message "Copied: %s" last)))
+        :action (lambda ()
+                  (kill-new last)
+                  (message "Copied: %s" last)))
        actions)
       actions)))
 
