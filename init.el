@@ -1517,10 +1517,29 @@ Walks up by counting matching braces/brackets — best-effort, not a parser."
   "Return non-nil when ANY of FILES exists in the current project root."
   (cl-some #'init-dwim-extra--project-has-file-p files))
 
+(defun init-dwim--project-compilation-buffer-name (mode project-root command)
+  "Return a unique compilation buffer name."
+  (let* ((project-name
+          (file-name-nondirectory
+           (directory-file-name project-root)))
+         (project-id
+          (substring (secure-hash 'sha1 project-root) 0 8))
+         (command-name
+          command))
+    (generate-new-buffer-name
+     (format "*dwimacs: %s [%s] %s*"
+             project-name
+             project-id
+             command-name))))
+
 (defun init-dwim--run-in-project (command &optional async)
   "Run COMMAND from the current project root.
 If ASYNC is non-nil use `async-shell-command', otherwise use `compile'."
-  (let ((default-directory (init-dwim--project-root)))
+  (let* ((default-directory (init-dwim--project-root))
+         (compilation-buffer-name-function
+          (lambda (mode)
+            (init-dwim--project-compilation-buffer-name
+             mode default-directory command))))
     (if async
         (async-shell-command command)
       (compile command))))
@@ -5860,14 +5879,17 @@ fractional part."
         :description "Compile or run a project command"
         :category "Project"
         :priority 66
-        :action (lambda ()
-                  (cond
-                   ((fboundp 'project-compile)
-                    (project-compile))
-                   ((fboundp 'projectile-compile-project)
-                    (projectile-compile-project nil))
-                   (t
-                    (call-interactively #'compile)))))
+        :action
+        (lambda ()
+          (let* ((default-directory root)
+                 (command (read-shell-command "Project command: "))
+                 (compilation-buffer-name-function
+                  (lambda (mode)
+                    (init-dwim--project-compilation-buffer-name
+                     mode default-directory command)))
+                 (project-compilation-buffer-name-function
+                  compilation-buffer-name-function))
+            (compile command))))
 
        (init-dwim-make-action
         :title "Open project root in Dired"
